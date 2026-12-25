@@ -1,0 +1,77 @@
+"""Start the test VM and talk to the agent in it."""
+import ctypes, gzip, io, json, os, re, shutil, socket, struct, subprocess, tempfile, time
+from PIL import Image, ImageChops
+HERE = os.path.dirname(os.path.abspath(__file__))
+KVM = os.access("/dev/kvm", os.R_OK | os.W_OK)
+ACCEL = ["-accel", "kvm", "-cpu", "host"] if KVM else ["-accel", "tcg,thread=multi", "-cpu", "max"]  # tcg: slow, not for speed tests
+WORK = os.path.join(os.path.dirname(HERE), "work")
+
+def initrd():
+    d = os.path.join(WORK, "initrd"); out = os.path.join(WORK, "initrd.gz")
+    src = os.path.join(HERE, "agent.c")
+    if os.path.exists(out) and os.path.getmtime(out) > os.path.getmtime(src): return out
+    os.makedirs(d, exist_ok=True)
+    subprocess.run(["gcc", "-O2", "-static", "-Wall", "-o", d + "/init", src], check=True)
+    r = subprocess.run("echo init | cpio -o -H newc --quiet", shell=True, cwd=d, check=True, stdout=subprocess.PIPE)
+    open(out, "wb").write(gzip.compress(r.stdout)); return out
+
+class VM:
+    def __init__(self, kernel, append="", mem=768):
+        rd = initrd(); self.dir = tempfile.mkdtemp(prefix="vm-", dir=os.environ.get("VMTMP", "/tmp"))
+        q, a = self.dir + "/qmp", self.dir + "/agent"; self.log = self.dir + "/console.log"
+        self.p = subprocess.Popen(["qemu-system-x86_64", *ACCEL, "-smp", "2", "-m", str(mem),
+            "-display", "none", "-nic", "none", "-vga", "none", "-device", "bochs-display,edid=on,xres=1024,yres=768",
+            "-kernel", os.path.join(WORK, "bzImage-" + kernel), "-initrd", rd, "-no-reboot",
+            "-append", "console=tty0 console=ttyS0 loglevel=4 panic=-1 consoleblank=0 " + append,
+            "-serial", "file:" + self.log, "-chardev", f"socket,id=a,path={a},server=on,wait=off", "-serial", "chardev:a",
+            "-qmp", f"unix:{q},server=on,wait=off"], stderr=open(self.dir + "/qemu.err", "w"),
+            preexec_fn=lambda: ctypes.CDLL(None).prctl(1, 15))  # the VM must not outlive the test
+        self.q = self._conn(q).makefile("rw"); self.q.readline(); self.qmp("qmp_capabilities")
+        self.a = self._conn(a); self.a.settimeout(90 if KVM else 240); self.f = self.a.makefile("rb")
+        while self.f.readline() != b"READY\n": pass
+    def _conn(self, path):
+        for _ in range(200):
+            try:
+                s = socket.socket(socket.AF_UNIX); s.connect(path); return s
+            except OSError: time.sleep(0.05)
+        raise RuntimeError("no VM: " + open(self.dir + "/qemu.err").read())
+    def qmp(self, cmd, **args):
+        self.q.write(json.dumps({"execute": cmd, "arguments": args}) + "\n"); self.q.flush()
+        while True:
+            r = json.loads(self.q.readline())
+            if "return" in r: return r["return"]
+            if "error" in r: raise RuntimeError(r)
+    def cmd(self, name, *a, data=b"", ok=True):
+        self.a.sendall(f"{name} {len(data)} {' '.join(map(str, a))}\n".encode() + data)
+        l = self.f.readline()
+        if not l: raise RuntimeError("VM died:\n" + self.console()[-3000:])
+        err, n = map(int, l.split()); d = self.f.read(n)
+        if ok and err: raise RuntimeError(f"{name} {a}: {os.strerror(err)}")
+        return d if ok else (err, d)
+    def write(self, tty, s): self.cmd("write", tty, data=s.encode() if isinstance(s, str) else s)
+    def get(self, path): return self.cmd("get", 0, data=path.encode())
+    def put(self, path, data, off=0, ok=True): return self.cmd("put", 0, off, data=path.encode() + b"\0" + data, ok=ok)
+    def _shot(self):
+        p = self.dir + "/s.ppm"; self.qmp("screendump", filename=p); return Image.open(io.BytesIO(open(p, "rb").read())).convert("RGB")
+    def shot(self):
+        """Screenshot, once the screen stands still."""
+        time.sleep(0.06); a = self._shot()
+        for _ in range(100):
+            time.sleep(0.04); b = self._shot()
+            if ImageChops.difference(a, b).getbbox() is None: return b
+            a = b
+        raise RuntimeError("screen doesn't stand still")
+    def redraw(self, tty=1, other=9):
+        self.cmd("vt", other); self.cmd("vt", tty)
+    def console(self): return open(self.log, errors="replace").read()
+    def problems(self):
+        return [l for l in self.console().splitlines() if re.search(r"BUG|KASAN|UBSAN|WARNING|Oops|possible (circular|recursive)|inconsistent lock|Call Trace|sleeping function|refcount|Kernel panic|general protection", l)]
+    def close(self):
+        try: self.cmd("off"); self.p.wait(10)
+        except Exception: self.p.kill(); self.p.wait()
+        pr = self.problems(); log = self.console(); shutil.rmtree(self.dir); return pr, log
+
+def psf512():
+    d = gzip.open("/usr/share/consolefonts/ter-v32b.psf.gz").read()
+    _, _, hs, _, n, sz, h, w = struct.unpack("<8I", d[:32]); assert (n, h, w, sz) == (512, 32, 16, 64)
+    return w, h, n, d[hs:hs + n * sz]

@@ -1,0 +1,11 @@
+/work/
+__pycache__/
+*.pyc
+*.orig
+*.rej
+/claude-resume.sh
+# working notes, about one machine
+/STATE.md
+/PLAN.md
+/CLAUDE.md
+/START-PROMPT.md

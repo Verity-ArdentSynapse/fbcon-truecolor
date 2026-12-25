@@ -1,0 +1,3 @@
+
+# Other machines don't know the terminal type of the patched console (fbcon-truecolor)
+case ${TERM} in linux-256color|linux-direct) alias ssh='TERM=linux ssh' ;; esac

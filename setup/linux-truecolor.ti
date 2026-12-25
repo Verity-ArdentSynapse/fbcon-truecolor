@@ -1,0 +1,17 @@
+# Linux console with the fbcon-truecolor patch.
+# Based on linux-16color. ccc/initc are gone: \E]P can only set colors 0-15.
+# smcup/rmcup: programs like less and vim bring back the previous screen when they quit.
+# ncv: underline and dim are shown as colors on this console.
+linux-256color|Linux console with 256 colors (fbcon-truecolor patch),
+	colors#0x100, pairs#0x10000, ncv#18, ccc@, initc@,
+	smcup=\E[?1049h, rmcup=\E[?1049l,
+	setab=\E[%?%p1%{8}%<%t4%p1%d%e%p1%{16}%<%t10%p1%{8}%-%d%e48;5;%p1%d%;m,
+	setaf=\E[%?%p1%{8}%<%t3%p1%d%e%p1%{16}%<%t9%p1%{8}%-%d%e38;5;%p1%d%;m,
+	use=linux-16color,
+
+linux-direct|Linux console with direct colors (fbcon-truecolor patch),
+	RGB, colors#0x1000000, pairs#0x10000, CO#8, ncv#18, ccc@, initc@,
+	smcup=\E[?1049h, rmcup=\E[?1049l,
+	setab=\E[%?%p1%{8}%<%t4%p1%d%e48;2;%p1%{65536}%/%d;%p1%{256}%/%{255}%&%d;%p1%{255}%&%d%;m,
+	setaf=\E[%?%p1%{8}%<%t3%p1%d%e38;2;%p1%{65536}%/%d;%p1%{256}%/%{255}%&%d;%p1%{255}%&%d%;m,
+	use=linux-16color,

@@ -1,0 +1,13 @@
+" ~/.vimrc
+source $VIMRUNTIME/defaults.vim
+set background=dark
+
+" 24-bit colours where the terminal has them (console: kernel with fbcon-truecolor)
+if $COLORTERM ==# 'truecolor' && &term !~# '^linux\(-16color\)\?$'
+	let &t_8f = "\<Esc>[38;2;%lu;%lu;%lum"
+	let &t_8b = "\<Esc>[48;2;%lu;%lu;%lum"
+	set termguicolors
+endif
+silent! colorscheme catppuccin
+" Keep the background of the terminal instead of the theme's blue-grey
+highlight Normal guibg=NONE ctermbg=NONE
