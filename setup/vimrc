@@ -8,6 +8,6 @@ if $COLORTERM ==# 'truecolor' && &term !~# '^linux\(-16color\)\?$'
 	let &t_8b = "\<Esc>[48;2;%lu;%lu;%lum"
 	set termguicolors
 endif
-silent! colorscheme catppuccin
-" Keep the background of the terminal instead of the theme's blue-grey
+silent! colorscheme modus-vivendi
+" Keep the background of the terminal instead of the theme's own
 highlight Normal guibg=NONE ctermbg=NONE

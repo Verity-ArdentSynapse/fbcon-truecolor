@@ -12,7 +12,7 @@ More screenshots: [tmux and vim](docs/tmux.png), [vim](docs/vim.png).
    `CONFIG_FRAMEBUFFER_CONSOLE_TRUECOLOR=y`. It needs a DRM driver with fbdev emulation (amdgpu, i915, ...).
    After the reboot, `/sys/class/graphics/fbcon/truecolor` contains 1. `fbcon=truecolor:off` on the kernel command line turns it off.
 2. System: `setup/install.sh` as root. Read it first: it edits `/boot/refind_linux.conf` and expects boot lines named "Gentoo".
-3. User: copy `setup/vimrc` to `~/.vimrc`, `setup/inputrc` to `~/.inputrc`, `setup/tmux.conf` to `~/.config/tmux/tmux.conf`, and add
+3. User: copy `setup/vimrc` to `~/.vimrc`, `setup/modus-vivendi.vim` to `~/.vim/colors/`, `setup/inputrc` to `~/.inputrc`, `setup/tmux.conf` to `~/.config/tmux/tmux.conf`, and add
    `setup/bashrc-ssh` to `~/.bashrc`.
 
 `sh tests/colors.sh` shows a colour chart.
@@ -21,8 +21,10 @@ More screenshots: [tmux and vim](docs/tmux.png), [vim](docs/vim.png).
 |---|---|
 | `linux-truecolor.ti` | terminfo entries `linux-256color` (the one to use) and `linux-direct` ([why not](docs/term.png)) |
 | `fbcon-truecolor.sh` | for `/etc/profile.d`: sets TERM and COLORTERM, only if the running kernel has the patch |
-| `mocha.vtrgb` | Catppuccin Mocha with a black background, for `setvtrgb`, from https://github.com/catppuccin/tty |
-| `install.sh` | installs the three above; the palette goes on the kernel command line |
+| `modus-vivendi.vtrgb` | the console palette, for `setvtrgb`: colours of the Modus themes, https://protesilaos.com/emacs/modus-themes |
+| `modus-vivendi.vim` | the same colours for vim |
+| `mocha.vtrgb` | not installed, an alternative: Catppuccin Mocha with a black background, from https://github.com/catppuccin/tty |
+| `install.sh` | installs the terminfo entries, the profile script and the Modus palette; the palette goes on the kernel command line |
 
 ## Limits
 - Italic and underline don't show on text with a 24-bit foreground. The console marks them with a colour, and the RGB one wins.
@@ -42,4 +44,5 @@ Needs clang, rsync, QEMU with KVM, Python with Pillow, a static glibc, and Termi
     tools/make-patch.sh            # after changes in work/linux: writes the patch again
 
 ## Licence
-GPL-2.0, see `LICENSE`. The patch is a derived work of the Linux kernel. The palette is from Catppuccin (MIT).
+GPL-2.0, see `LICENSE`. The patch is a derived work of the Linux kernel. The colours are from the Modus themes by
+Protesilaos Stavrou and, in `mocha.vtrgb`, from Catppuccin (MIT).
