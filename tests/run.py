@@ -180,8 +180,34 @@ def speed(kernel,append=""):
             best=min(float(vm.cmd("bench",T,k,data=d)) for _ in range(5)); out[f"{n}-{'16x32' if big else '8x16'}"]=round(100*k/best)
     return vm,out
 
+# the default colours that Kconfig offers, black red green yellow blue magenta cyan white, then the bright ones
+THEMES={"vga":"000000 aa0000 00aa00 aa5500 0000aa aa00aa 00aaaa aaaaaa 555555 ff5555 55ff55 ffff55 5555ff ff55ff 55ffff ffffff",
+ "modus-vivendi":"000000 ff8059 44bc44 d0bc00 2fafff feacd0 00d3d0 bfbfbf 595959 ef8b50 70b900 c0c530 79a8ff b6a0ff 6ae4b9 ffffff",
+ "catppuccin-mocha":"1e1e2e f38ba8 a6e3a1 f9e2af 89b4fa f5c2e7 94e2d5 bac2de 585b70 f38ba8 a6e3a1 f9e2af 89b4fa f5c2e7 94e2d5 a6adc8",
+ "gruvbox-dark":"282828 cc241d 98971a d79921 458588 b16286 689d6a a89984 928374 fb4934 b8bb26 fabd2f 83a598 d3869b 8ec07c ebdbb2",
+ "nord":"2e3440 bf616a a3be8c ebcb8b 81a1c1 b48ead 88c0d0 e5e9f0 4c566a bf616a a3be8c ebcb8b 81a1c1 b48ead 8fbcbb eceff4",
+ "dracula":"282a36 ff5555 50fa7b f1fa8c bd93f9 ff79c6 8be9fd f8f8f2 6272a4 ff7777 70fa9b ffb86c cfa9ff ff88e8 97e2ff ffffff"}
+def theme(name,append="",want=None):
+    """A kernel with this theme built in has its colours from the start, and boot options override them."""
+    vm=VM("theme-"+name,append); cols=[tuple(bytes.fromhex(x)) for x in THEMES[name].split()]
+    if want: cols=[tuple(want[c][i] for c in range(3)) for i in range(16)]
+    for c,n in enumerate(("red","grn","blu")):
+        got=vm.get(f"/sys/module/vt/parameters/default_{n}").decode().strip(); check(f"{name}-{n}",got==",".join(str(q[c]) for q in cols),got)
+    vm.cmd("vt",1); s=CLR+"".join(f"\x1b[48;5;{i}m " for i in range(16))+"\x1b[0m#"
+    def screen(tag):
+        im=vm.shot(); f=Font.__new__(Font); f.w,f.h=8,16
+        for i in range(16): check(f"{name}-{tag}-{i}",px(im,f,i,0)=={cols[i]},str(px(im,f,i,0)))
+        check(f"{name}-{tag}-text",px(im,f,16,0)=={cols[7],cols[0]},str(px(im,f,16,0)))
+        check(f"{name}-{tag}-screen",im.getpixel((im.size[0]-1,im.size[1]-1))==cols[0])
+    vm.write(1,s); screen("start")
+    vm.write(1,"\x1b]P1010203\x1b]R"); vm.redraw(); screen("reset")   # ESC ] R goes back to the theme
+    return vm,"done"
+def theme_param():
+    w=[[(i*k+9)%256 for i in range(16)] for k in (3,7,11)]
+    return theme("nord"," ".join(f"vt.default_{n}="+",".join(map(str,v)) for n,v in zip(("red","grn","blu"),w)),w)
+
 GROUPS={**{f"fuzz256-{i}":(fuzz,"debug",0,i,45) for i in range(2)},**{f"fuzz512-{i}":(fuzz,"debug",1,10+i,45) for i in range(2)},"fuzzfast":(fuzz,"fast",1,99,45),
- "regress-base":(regress_base,),"regress-off":(regress_off,),"regress-param":(regress_param,),"targeted256":(targeted,0),"targeted512":(targeted,1),"nomem":(nomem,),"rotate":(rotate,),"legacy":(fuzz,"legacy",1,5,25)}
+ "regress-base":(regress_base,),"regress-off":(regress_off,),"regress-param":(regress_param,),"targeted256":(targeted,0),"targeted512":(targeted,1),"nomem":(nomem,),"rotate":(rotate,),**{"theme-"+n:(theme,n) for n in THEMES},"theme-param":(theme_param,),"legacy":(fuzz,"legacy",1,5,25)}
 SPEED={**{f"mutant{i}":(fuzz,f"m{i}",i%2,7,25) for i in range(1,5)},**{f"speed-{k}{i}":(speed,k) for i in (1,2) for k in ("base","off","fast")}}
 def run(name):
     fails.clear(); vm=None; t=time.time(); fn,*a={**GROUPS,**SPEED}[name]; res=None; pr=[]

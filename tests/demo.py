@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Screenshots of real programs on the patched console, in work/shots. Usage: demo.py chart|term|vim|tmux|restore ...
-The programs run on this machine in a pseudo-terminal, what they print goes to the VM. Their questions to the terminal stay
-unanswered or show up as text (^[[2;2R)."""
-import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+The programs run on this machine in a pseudo-terminal, what they print goes to the VM. Their questions to the terminal are
+taken out and stay unanswered: nothing in the VM reads the answers, so its tty would echo them onto the screen (^[[2;2R)."""
+import fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
 from PIL import Image, ImageChops
-from vm import VM, WORK, HERE, psf512
+from vm import VM, WORK, HERE, psf512, psfmap
 SETUP=os.path.join(os.path.dirname(HERE),"setup"); SHOTS=WORK+"/shots"; TI=WORK+"/ti"; BIG=(24,64)
+ASK=re.compile(rb"\x1b\[[56]n|\x1b\[[>=]?0?c|\x1bZ")  # cursor position, status, device attributes
 def start(argv,term="linux-256color",color="truecolor"):
     pid,fd=pty.fork()
     if not pid:
@@ -21,9 +22,9 @@ def read(fd,wait=.5):
         except OSError: break
         if not b: break
         out+=b
-    return out.replace(b"\r\n",b"\n")
+    return ASK.sub(b"",out).replace(b"\r\n",b"\n")
 def vm(kernel="fast"):
-    v=VM(kernel); w,h,n,d=psf512(); v.cmd("vt",1); v.cmd("font",1,w,h,n,data=d); v.write(1,b"\x1bc\x1b[?25l"); return v
+    v=VM(kernel); w,h,n,d=psf512(); v.cmd("vt",1); v.cmd("font",1,w,h,n,data=d); v.cmd("unimap",1,data=psfmap()); v.write(1,b"\x1bc\x1b[?25l"); return v
 def stack(ims,name):
     im=Image.new("RGB",(ims[0].width,sum(i.height+10 for i in ims)-10),"white"); y=0
     for i in ims: im.paste(i,(0,y)); y+=i.height+10

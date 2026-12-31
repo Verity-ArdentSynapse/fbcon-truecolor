@@ -3,7 +3,7 @@
 set -e
 P=$(cd "$(dirname "$0")/.." && pwd); W=$P/work; L=$W/linux-mut
 F=drivers/video/fbdev/core/fbcon.c; V=drivers/tty/vt/vt.c
-[ -e $L ] || cp -a --reflink=auto $W/linux $L
+rsync -a --delete $W/linux/ $L/
 mut() { # name file from to
 	cp $W/linux/$F $L/$F; cp $W/linux/$V $L/$V; python3 -I - "$L/$2" "$3" "$4" <<'PY'
 import sys; p,a,b=sys.argv[1:]; s=open(p).read(); assert s.count(a)==1,(s.count(a),a); open(p,'w').write(s.replace(a,b))

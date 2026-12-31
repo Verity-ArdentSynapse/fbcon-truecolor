@@ -1,3 +1,4 @@
+" SPDX-License-Identifier: GPL-3.0-or-later
 " Modus Vivendi for Vim: black background, colours of the Modus themes (Protesilaos Stavrou).
 " The cterm numbers are the 16 terminal colours, for consoles without 24-bit colour.
 highlight clear

@@ -75,3 +75,9 @@ def psf512():
     d = gzip.open("/usr/share/consolefonts/ter-v32b.psf.gz").read()
     _, _, hs, _, n, sz, h, w = struct.unpack("<8I", d[:32]); assert (n, h, w, sz) == (512, 32, 16, 64)
     return w, h, n, d[hs:hs + n * sz]
+
+def psfmap():
+    """The font's own Unicode table, as setfont loads it. Without it the kernel takes the glyphs for code page 437."""
+    d = gzip.open("/usr/share/consolefonts/ter-v32b.psf.gz").read(); _, _, hs, fl, n, sz, _, _ = struct.unpack("<8I", d[:32]); assert fl & 1
+    t = d[hs + n * sz:].split(b"\xff")[:n]  # per glyph: characters in UTF-8, then sequences that start with 0xfe
+    return b"".join(struct.pack("<2H", ord(c), i) for i, e in enumerate(t) for c in e.split(b"\xfe")[0].decode() if ord(c) < 65536)

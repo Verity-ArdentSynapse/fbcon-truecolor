@@ -101,6 +101,10 @@ int main(void)
 			struct console_font_op op = { .op = KD_FONT_OP_SET, .width = a[1], .height = a[2], .charcount = a[3], .data = buf };
 			if (ioctl(fd, KDFONTOP, &op)) err = errno;
 			reply(err, 0, 0);
+		} else if (!strcmp(cmd, "unimap")) { // payload: pairs of u16, Unicode and glyph
+			struct unimapinit ui = {0}; struct unimapdesc ud = { len / 4, (void *)buf };
+			if (ioctl(fd, PIO_UNIMAPCLR, &ui) || ioctl(fd, PIO_UNIMAP, &ud)) err = errno;
+			reply(err, 0, 0);
 		} else if (!strcmp(cmd, "resize")) {
 			struct vt_sizes s = { .v_rows = a[1], .v_cols = a[2] };
 			if (ioctl(fd, VT_RESIZE, &s)) err = errno;
