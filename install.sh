@@ -26,7 +26,8 @@ Usage: ./install.sh [options] [step]
 
 Without a step it checks the system and then goes through all of them. Every change is asked first.
 
-  check      only look, change nothing
+  check      only look, change nothing: is this system ready?
+  postcheck  only look, change nothing: did it all work? For after the reboot, best on a console (Ctrl+Alt+F2)
   kernel     find or download the kernel source, patch, configure, build, install
   terminal   terminfo entry and login script, so that programs use the colours
   setfont    download, patch and build kbd's setfont, for fonts with more than 512 glyphs
@@ -237,6 +238,65 @@ check() {
 	fi
 }
 
+result() { # result ok|FAIL|skip TEXT [WHAT TO DO]
+	printf '  %-4s %s\n' "$1" "$2"
+	[ "$1" != FAIL ] || { bad=$((bad + 1)); [ -z "${3:-}" ] || say "       $3"; }
+}
+postcheck() {
+	head1 "Did it work?"
+	bad=0; c=$(running_config 2>/dev/null)
+	con=n; case $(tty 2>/dev/null) in /dev/tty[0-9]*) con=y;; esac
+	if has_colours; then result ok "this kernel, $(uname -r), shows 24-bit colours"
+	elif printf '%s\n' "$c" | grep -q '^CONFIG_FRAMEBUFFER_CONSOLE_TRUECOLOR=y'; then
+		result FAIL "this kernel has the patch, but the colours are off" "See that a DRM graphics driver is loaded, and that fbcon=truecolor:off is not in /proc/cmdline."
+	else
+		o=$(ls -d /lib/modules/*-truecolor 2>/dev/null | sed 's,.*/,,' | tr '\n' ' ')
+		result FAIL "the running kernel, $(uname -r), doesn't have the patch" "${o:+Installed, but not running: $o- }Choose the new kernel in the boot loader. If it isn't there, add an entry."
+	fi
+	if ! have infocmp; then result skip "terminal type: infocmp is missing"
+	elif infocmp linux-256color >/dev/null 2>&1; then result ok "the terminal type linux-256color is installed"
+	else result FAIL "the terminal type linux-256color is missing" "Run ./install.sh terminal"; fi
+	if [ -f /etc/profile.d/fbcon-truecolor.sh ]; then result ok "the login script is installed"
+	else result FAIL "/etc/profile.d/fbcon-truecolor.sh is missing" "Run ./install.sh terminal"; fi
+	if [ $con = n ]; then result skip "TERM and COLORTERM: this is not a console. Run it again on one (Ctrl+Alt+F2)"
+	elif [ "${TERM:-}" = linux-256color ] && [ "${COLORTERM:-}" = truecolor ]; then result ok "programs are told about the colours"
+	else result FAIL "TERM=${TERM:-} COLORTERM=${COLORTERM:-}, not linux-256color and truecolor" "Log out and in again. If that doesn't help, your shell doesn't read /etc/profile.d."; fi
+	if [ -z "$c" ]; then result skip "big fonts: can't read this kernel's config"
+	elif ! printf '%s\n' "$c" | grep -q '^CONFIG_FB_GLYPH_21BIT=y'; then result skip "big fonts: not in this kernel"
+	else
+		if setfont_patched; then result ok "$(command -v setfont) can load big fonts"
+		else result FAIL "setfont can't load big fonts" "Run ./install.sh setfont"; fi
+		if [ $con = y ] && setfont_patched; then
+			t=$(mktemp -d) || exit 1; n=
+			# PSF2: the number of glyphs is at byte 16
+			setfont -O "$t/f" 2>/dev/null && [ "$(od -An -tx1 -N4 "$t/f" | tr -d ' ')" = 72b54a86 ] && n=$(od -An -tu4 -j16 -N4 "$t/f" | tr -d ' ')
+			rm -rf "$t"
+			if [ "${n:-0}" -gt 512 ]; then result ok "a font with $n glyphs is loaded"
+			else result skip "no big font is loaded now. ./install.sh font makes one, setfont loads it"; fi
+		fi
+	fi
+	if [ -f "$DESTDIR$MANIFEST" ]; then
+		m=$(while IFS= read -r line; do
+			f=$(printf '%s\n' "$line" | cut -c67-)
+			[ -f "$DESTDIR$f" ] && [ "$(sha256sum < "$DESTDIR$f" | cut -d' ' -f1)" = "${line%% *}" ] || printf '%s ' "$f"
+		done < "$DESTDIR$MANIFEST")
+		if [ -z "$m" ]; then result ok "all installed files are there and unchanged"
+		else result FAIL "missing or changed since: $m" "If you didn't do that on purpose, run the step again that installs them."; fi
+	else result skip "installed files: this script has no list of any"; fi
+	if l=$(dmesg 2>/dev/null) && [ -n "$l" ]; then
+		if printf '%s\n' "$l" | grep -E 'Oops|BUG:|WARNING:' | grep -q .; then
+			result FAIL "the kernel log has errors, which may have other causes" "Look at them: dmesg | grep -E -A20 'Oops|BUG:|WARNING:'"
+		else result ok "no errors in the kernel log"; fi
+	else result skip "kernel log: only root can read it (sudo dmesg)"; fi
+	say ""
+	if [ $bad = 0 ]; then say "Nothing is wrong as far as a script can tell. Now look for yourself, on a console:"
+		say "  sh $P/tests/colors.sh               # smooth gradients"
+		say "  python3 $P/tests/console-test.py    # shows screens and asks if they look right"
+		return 0
+	fi
+	say "Problems: $bad"; return 1
+}
+
 # ---- Kernel
 
 fetch() { # fetch URL SHA256 FILE
@@ -315,7 +375,16 @@ choose_patch() { # sets BIG and applies the patch
 		die "$want.patch doesn't fit Linux $(version_of "$TREE"). It is made for $KVER: start again and choose d to download that."
 	else
 		v=$(version_of "$TREE"); case $v in "$KVER"*) ;; *) warn "The patch fits, but was only tested with $KVER, not with $v.";; esac
-		yes "Patch $TREE?" y || die "stopped, nothing was changed."
+		# Lines that moved are harmless. "Fuzz" means that the code around a change is not what the patch expects
+		l=$(patch -p1 -f --dry-run -d "$TREE" < "$P/patches/$want.patch" 2>/dev/null); d=y
+		case $l in
+			*fuzz*) d=n; warn "Not an exact match: in $(printf '%s\n' "$l" | grep -c fuzz) places the code around a change differs from what the patch expects:"
+				printf '%s\n' "$l" | awk '/^(checking|patching) file/{f=$3} /fuzz/ && !seen[f]++{print "      " f}'
+				say "    It may still work, but it can also fail to build or misbehave. Keep a kernel that works.";;
+			*offset*) say "The patch matches exactly, only some line numbers differ. That is harmless.";;
+			*) say "The patch matches this source exactly.";;
+		esac
+		yes "Patch $TREE?" $d || die "stopped, nothing was changed."
 	fi
 	patch_tree "$want" || die "$want.patch doesn't fit here. The source is without the patch now."
 	say "Patched: $TREE"
@@ -588,7 +657,7 @@ while [ $# -gt 0 ]; do
 		-h|--help) usage; exit 0;;
 		--source|--work|--jobs) [ $# -ge 2 ] || die "$1 needs a value."
 			case $1 in --source) SOURCE=$2;; --work) WORK=$2;; --jobs) JOBS=$2;; esac; shift;;
-		check|kernel|terminal|setfont|font|remove) [ -z "$step" ] || die "only one step at a time."; step=$1;;
+		check|postcheck|kernel|terminal|setfont|font|remove) [ -z "$step" ] || die "only one step at a time."; step=$1;;
 		*) usage >&2; die "unknown argument: $1";;
 	esac
 	shift
@@ -599,6 +668,7 @@ case $WORK in /*) ;; *) WORK=$PWD/$WORK;; esac
 
 case $step in
 	check) check;;
+	postcheck) postcheck; exit;;
 	kernel) kernel;;
 	terminal) terminal;;
 	setfont) setfont_step;;
@@ -612,9 +682,7 @@ case $step in
 		terminal
 		if [ "$BIG" = y ] || has_big_fonts; then setfont_step; font_step; fi
 		head1 "Done"
-		if has_colours; then say "Log in again on a console (Ctrl+Alt+F2), then: sh $P/tests/colors.sh"
-		else say "After you have booted the new kernel, log in on a console and check it:"
-			say "  cat /sys/class/graphics/fbcon/truecolor    # must say 1"
-			say "  sh $P/tests/colors.sh"
+		if has_colours; then say "Log in again on a console (Ctrl+Alt+F2), then run: $P/install.sh postcheck"
+		else say "After you have booted the new kernel, log in on a console and run: $P/install.sh postcheck"
 		fi;;
 esac

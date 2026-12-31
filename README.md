@@ -23,6 +23,7 @@ Run it as your normal user. It is written for any distribution (tried on Arch, A
 1. **Kernel.** It looks for kernel sources in `/usr/src` and other usual places, takes a directory you type, or downloads Linux 7.3.10
    from kernel.org. Then it patches the source, starts from the config of your running kernel, and offers to build and install the result
    next to your current kernel. You can stop after any step and go on the way you usually build kernels.
+   Other versions than 7.3.10 are allowed: the script tries the patch first, warns if the match isn't exact, and changes nothing if it doesn't fit.
 2. **Terminal setup.** The terminal type `linux-256color` and a login script, so that programs know about the colours. The script does
    nothing on other kernels, in other terminals and over SSH.
 3. **setfont**, if you want big fonts: it downloads kbd 2.10.0, patches and builds it, and puts three programs into `/usr/local/bin`.
@@ -35,7 +36,7 @@ old kernel. With Secure Boot you have to sign the kernel.
 
 After the reboot, on a console (Ctrl+Alt+F2):
 
-    cat /sys/class/graphics/fbcon/truecolor    # 1: the kernel shows 24-bit colours
+    ./install.sh postcheck                     # did everything work? If not, it says what to do
     sh tests/colors.sh                         # a colour chart
     python3 tests/console-test.py              # optional: shows screens and asks you if they look right
 
