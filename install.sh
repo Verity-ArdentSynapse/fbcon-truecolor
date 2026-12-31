@@ -29,6 +29,8 @@ Without a step it checks the system and then goes through all of them. Every cha
 
   check      only look, change nothing: is this system ready?
   postcheck  only look, change nothing: did it all work? For after the reboot, best on a console (Ctrl+Alt+F2)
+  test       show test screens on a console and ask if they look right. Elsewhere only a colour chart.
+             What follows goes to the test: test --font FILE, test --help
   kernel     find or download the kernel source, patch, configure, build, install
   terminal   terminfo entry and login script, so that programs use the colours
   setfont    download, patch and build kbd's setfont, for fonts with more than 512 glyphs
@@ -291,11 +293,20 @@ postcheck() {
 	else result skip "kernel log: only root can read it (sudo dmesg)"; fi
 	say ""
 	if [ $bad = 0 ]; then say "Nothing is wrong as far as a script can tell. Now look for yourself, on a console:"
-		say "  sh $P/tests/colors.sh               # smooth gradients"
-		say "  python3 $P/tests/console-test.py    # shows screens and asks if they look right"
+		say "  $P/install.sh test    # shows screens and asks if they look right"
 		return 0
 	fi
 	say "Problems: $bad"; return 1
+}
+
+test_step() { # test_step [OPTION...]: the options are for console-test.py. 2 = only the chart was shown
+	why=
+	case $(tty 2>/dev/null) in /dev/tty[0-9]*) ;; *) [ $# -gt 0 ] || why="this is not a console. Run it again on one (Ctrl+Alt+F2)";; esac
+	have python3 || why="python3 is missing"
+	if [ -z "$why" ]; then python3 "$P/tests/console-test.py" "$@"; return; fi
+	sh "$P/tests/colors.sh"
+	say ""; say "The gradients must be smooth. Only this chart was shown: $why."
+	return 2
 }
 
 # ---- Kernel
@@ -658,6 +669,7 @@ while [ $# -gt 0 ]; do
 		-h|--help) usage; exit 0;;
 		--source|--work|--jobs) [ $# -ge 2 ] || die "$1 needs a value."
 			case $1 in --source) SOURCE=$2;; --work) WORK=$2;; --jobs) JOBS=$2;; esac; shift;;
+		test) [ -z "$step" ] || die "only one step at a time."; step=test; shift; break;; # the rest is for the test
 		check|postcheck|kernel|terminal|setfont|font|remove) [ -z "$step" ] || die "only one step at a time."; step=$1;;
 		*) usage >&2; die "unknown argument: $1";;
 	esac
@@ -670,6 +682,7 @@ case $WORK in /*) ;; *) WORK=$PWD/$WORK;; esac
 case $step in
 	check) check;;
 	postcheck) postcheck; exit;;
+	test) test_step "$@"; exit;;
 	kernel) kernel;;
 	terminal) terminal;;
 	setfont) setfont_step;;

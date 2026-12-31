@@ -15,8 +15,7 @@ the script does that for you.
 Then see that your boot loader has an entry for the new kernel, keep the old one, and reboot. Log in on a console (Ctrl+Alt+F2):
 
     ./install.sh postcheck    # 3. did it all work? If not, it says what to do. Changes nothing
-    sh tests/colors.sh        # a colour chart: the gradients must be smooth
-    python3 tests/console-test.py    # optional: shows screens and asks you if they look right
+    ./install.sh test         # optional: shows screens and asks you if they look right. Needs Python 3
 
 `./install.sh --help` lists the single steps and options. `./install.sh remove` deletes the installed files and takes the patch out of the
 source; delete the kernel yourself. If the screen has problems, `fbcon=truecolor:off` on the kernel command line turns the colours off.

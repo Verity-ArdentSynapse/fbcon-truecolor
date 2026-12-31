@@ -32,6 +32,7 @@ run inexact-accepted kernel '1\ny\nn\n' 0 'Patched: '
 run inexact-out remove 'y\ny\n' 0 'Done. Build'
 cp "$T/orig/drivers/video/fbdev/core/fbcon.c" "$v"; same inexact-out-complete
 run no-files-listed postcheck '' '[01]' 'has no list of any'
+run test-chart-only test '' 2 'Only this chart was shown'
 run fonts-listed check '' 0 'Fonts for the console'
 run no-answer kernel '' 1 'no answer'
 run terminal terminal 'y\n' 0 'Installed /etc/profile.d'
