@@ -15,14 +15,21 @@ def initrd():
     r = subprocess.run("echo init | cpio -o -H newc --quiet", shell=True, cwd=d, check=True, stdout=subprocess.PIPE)
     open(out, "wb").write(gzip.compress(r.stdout)); return out
 
+# KSET=c16 or c32: test the combined patch (tools/build-vm.sh c16-fast ...). "base", "g21..." and "=NAME" stay as they are.
+KSET = os.environ.get("KSET", ""); CELL = 4 if KSET == "c32" else 2  # bytes of a cell in vcsa
+def image(k):
+    if k[0] == "=": k = k[1:]
+    elif KSET and k != "base" and k[:3] != "g21": k = KSET + "-" + k
+    return os.path.join(WORK, "bzImage-" + k)
+
 class VM:
-    def __init__(self, kernel, append="", mem=768):
+    def __init__(self, kernel, append="", mem=768, vga=False):
         rd = initrd(); self.dir = tempfile.mkdtemp(prefix="vm-", dir=os.environ.get("VMTMP", "/tmp"))
         q, a = self.dir + "/qmp", self.dir + "/agent"; self.log = self.dir + "/console.log"
         self.p = subprocess.Popen(["qemu-system-x86_64", *ACCEL, "-smp", "2", "-m", str(mem),
-            "-display", "none", "-nic", "none", "-vga", "none", "-device", "bochs-display,edid=on,xres=1024,yres=768",
-            "-kernel", os.path.join(WORK, "bzImage-" + kernel), "-initrd", rd, "-no-reboot",
-            "-append", "console=tty0 console=ttyS0 loglevel=4 panic=-1 consoleblank=0 " + append,
+            "-display", "none", "-nic", "none", *(("-vga", "std") if vga else ("-vga", "none", "-device", "bochs-display,edid=on,xres=1024,yres=768")),
+            "-kernel", image(kernel), "-initrd", rd, "-no-reboot",
+            "-append", "console=tty0 console=ttyS0 loglevel=4 panic=-1 consoleblank=0 " + ("nomodeset " if vga else "") + append,
             "-serial", "file:" + self.log, "-chardev", f"socket,id=a,path={a},server=on,wait=off", "-serial", "chardev:a",
             "-qmp", f"unix:{q},server=on,wait=off"], stderr=open(self.dir + "/qemu.err", "w"),
             preexec_fn=lambda: ctypes.CDLL(None).prctl(1, 15))  # the VM must not outlive the test

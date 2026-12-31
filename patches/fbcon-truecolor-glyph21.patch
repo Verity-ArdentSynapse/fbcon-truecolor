@@ -1,0 +1,4961 @@
+24-bit colors (CONFIG_FRAMEBUFFER_CONSOLE_TRUECOLOR) and 21-bit glyph numbers (CONFIG_FB_GLYPH_21BIT) for the
+framebuffer console, for Linux 7.3.10. Apply either this patch or fbcon-truecolor.patch, not both.
+License: GPL-2.0, like the Linux kernel, which this is a derived work of.
+
+Colors: by Verity-ArdentSynapse, see fbcon-truecolor.patch.
+Glyphs: by Alan Mackenzie, "vt: Enlarge the framebuffer glyph size from 16 to 32 bits", 9 patches posted to the Linux
+kernel mailing list on 2026-08-27: https://ratatoskr.run/lkml/2026/08/17471304/t
+Alan Mackenzie has not reviewed this version. Please don't report its bugs to them or to the kernel developers.
+Changed here on 2026-12-30 and 2026-12-31 (by Verity-ArdentSynapse, with Claude): squashed, ported to 7.3.10, and
+- consolemap: dict->count was the number of map entries but used as the glyph limit. It is now the highest glyph
+  number plus one. Text read back from the screen and GIO_UNIMAP21 were incomplete with maps smaller than the font.
+- Fonts and inverse maps are allocated with kvmalloc, so fonts of 4 MB and more load.
+- con_font_get() works out the buffer size under the console lock.
+- With 21-bit glyphs, the software cursor (CSI ? c) and the mask of the mouse pointer (CSI ? m) changed bits of the
+  glyph number instead of the attribute.
+- With 512 glyphs and 16-bit cells, clearing while blink (CSI 5 m) is on used a brighter background than the cells.
+- It didn't compile with legacy acceleration, or without CONFIG_CONSOLE_TRANSLATIONS.
+- With 16-bit cells: characters from U+0200 on were shown as "?"; the layout of a cell now has one source,
+  vc_set_cell_layout(), and vgacon with its own 512-glyph layout works again; reading the font from vgacon crashed.
+- fbcon_switch() doesn't scroll over the logo: that left the cursor behind. Zero-width characters after wide ones,
+  screen maps (PIO_SCRNMAP and the like), monochrome attributes and partial writes to vcsa are right with 32-bit cells.
+- U+F000 to U+F1FF are glyph numbers again, but only for characters that the font lacks.
+- dummycon with deferred takeover, and writing characters to /dev/vcs over glyphs above 255, with 32-bit cells.
+- Limits for the size of fonts (16 MB) and Unicode maps; the new ioctls also work for 32-bit programs.
+- Kconfig: not together with console rotation, tile blitting or the VGA, MDA, STI and Newport text consoles, which
+  still use 16-bit cells.
+
+The optional default colors in drivers/tty/vt/vt_palette.h are the color values, without code, of the Modus themes by
+Protesilaos Stavrou (GPL-3.0-or-later) and of four themes under the MIT License:
+
+The colour values of these themes are used in patches/fbcon-truecolor.patch
+(drivers/tty/vt/vt_palette.h) and setup/mocha.vtrgb. Each is under the MIT License:
+
+Catppuccin   Copyright (c) 2021 Catppuccin
+Dracula      Copyright (c) 2021 Dracula Theme
+Gruvbox      by morhetz, https://github.com/morhetz/gruvbox (names no year or holder)
+Nord         Copyright (c) 2016-present Sven Greb <development@svengreb.de>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--- a/Documentation/fb/fbcon.rst
++++ b/Documentation/fb/fbcon.rst
+@@ -177,6 +177,23 @@ C. Boot options
+ 	The value 'n' overrides the number of bootup logos. 0 disables the
+ 	logo, and -1 gives the default which is the number of online CPUs.
+ 
++9. fbcon=truecolor:<on|off>
++
++	If the kernel is compiled with CONFIG_FRAMEBUFFER_CONSOLE_TRUECOLOR,
++	each character can have its own 24-bit colors, selected with the escape
++	sequences ESC [ 38 ; 2 ; r ; g ; b m (foreground), ESC [ 48 ; 2 ; r ;
++	g ; b m (background), and the variants for 256 colors. 'off' disables
++	this: the console then shows the closest of its 16 colors.
++
++	/sys/class/graphics/fbcon/truecolor is 1 if the console in the
++	foreground can show these colors. The file only exists if the kernel
++	has this feature.
++
++	With this feature, the 16 default colors can be chosen from several
++	themes when the kernel is configured ("Default console colors"). The
++	boot options vt.default_red, vt.default_grn and vt.default_blu override
++	them.
++
+ D. Attaching, Detaching and Unloading
+ =====================================
+ 
+--- a/drivers/accessibility/Kconfig
++++ b/drivers/accessibility/Kconfig
+@@ -21,6 +21,7 @@ config A11Y_BRAILLE_CONSOLE
+ 	bool "Console on braille device"
+ 	depends on VT
+ 	depends on SERIAL_CORE_CONSOLE
++	depends on !FB_GLYPH_21BIT
+ 	help
+ 	  Enables console output on a braille device connected to a 8250
+ 	  serial port. For now only the VisioBraille device is supported.
+--- a/drivers/accessibility/speakup/Kconfig
++++ b/drivers/accessibility/speakup/Kconfig
+@@ -3,6 +3,7 @@ menu "Speakup console speech"
+ 
+ config SPEAKUP
+ 	depends on VT
++	depends on !FB_GLYPH_21BIT
+ 	tristate "Speakup core"
+ 	help
+ 		This is the Speakup screen reader.  Think of it as a
+--- a/drivers/gpu/drm/clients/Kconfig
++++ b/drivers/gpu/drm/clients/Kconfig
+@@ -42,6 +42,18 @@ config DRM_FBDEV_EMULATION
+ 
+ 	  If in doubt, say "Y".
+ 
++config FB_GLYPH_21BIT
++	bool "Enable 21-bit glyphs in the frame buffer device"
++	depends on (DRM_FBDEV_EMULATION = y)
++	# These still use cells of 16 bits.
++	depends on !VGA_CONSOLE && !MDA_CONSOLE && !STI_CONSOLE
++	depends on !SGI_NEWPORT_CONSOLE && !FB_TILEBLITTING
++	help
++	  This option enables 21-bit glyphs in the fbdev framebuffer,
++	  surmounting the traditional restriction to 256/512 glyphs dating back
++	  to the VGA hardware of the 1980s and 1990s.  To use this effectively
++	  you will need a suitable font and possibly a suitable keyboard layout.
++
+ config DRM_FBDEV_OVERALLOC
+ 	int "Overallocation of the fbdev buffer"
+ 	depends on DRM_FBDEV_EMULATION
+--- a/drivers/gpu/drm/drm_fb_helper.c
++++ b/drivers/gpu/drm/drm_fb_helper.c
+@@ -1588,6 +1588,7 @@ static void drm_fb_helper_fill_var(struc
+ 	}
+ 
+ 	info->pseudo_palette = fb_helper->pseudo_palette;
++	info->flags |= FBINFO_DIRECT_PALETTE;
+ 	info->var.xoffset = 0;
+ 	info->var.yoffset = 0;
+ 	__fill_var(&info->var, info, fb);
+--- a/drivers/tty/vt/consolemap.c
++++ b/drivers/tty/vt/consolemap.c
+@@ -34,11 +34,11 @@
+ #include <linux/tty.h>
+ #include <linux/uaccess.h>
+ #include <linux/console.h>
+-#include <linux/consolemap.h>
+ #include <linux/vt_kern.h>
++#include <linux/consolemap.h>
+ #include <linux/string.h>
+ 
+-static unsigned short translations[][E_TABSZ] = {
++static u1632 translations[][E_TABSZ] = {
+   /* 8-bit Latin-1 mapped to Unicode -- trivial mapping */
+   [LAT1_MAP] = {
+     0x0000, 0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0006, 0x0007,
+@@ -184,66 +184,80 @@ static unsigned short translations[][E_T
+ /* The standard kernel character-to-font mappings are not invertible
+    -- this is just a best effort. */
+ 
+-#define MAX_GLYPH 512		/* Max possible glyph value */
++#ifdef CONFIG_FB_GLYPH_21BIT
++#define MAX_GLYPH 0x110000
++#define MAX_UNICODE 0x10ffff
++#else
++#define MAX_GLYPH 512
++#define MAX_UNICODE 0xffff
++#endif
+ 
+ static enum translation_map inv_translate[MAX_NR_CONSOLES];
+ 
+-#define UNI_DIRS	32U
++#define UNI_PLANES	32U	/* Actually, only 17. */
++#define UNI_PLANE_DIRS	32U
+ #define UNI_DIR_ROWS	32U
+ #define UNI_ROW_GLYPHS	64U
+ 
++#define UNI_PLANE_BITS		GENMASK(20, 16)
+ #define UNI_DIR_BITS		GENMASK(15, 11)
+ #define UNI_ROW_BITS		GENMASK(10,  6)
+ #define UNI_GLYPH_BITS		GENMASK( 5,  0)
+ 
++#ifdef CONFIG_FB_GLYPH_21BIT
++#define UNI_PLANE(uni)		FIELD_GET(UNI_PLANE_BITS, (uni))
++#else
++#define UNI_PLANE(uni)		0
++#endif
+ #define UNI_DIR(uni)		FIELD_GET(UNI_DIR_BITS, (uni))
+ #define UNI_ROW(uni)		FIELD_GET(UNI_ROW_BITS, (uni))
+ #define UNI_GLYPH(uni)		FIELD_GET(UNI_GLYPH_BITS, (uni))
+ 
+-#define UNI(dir, row, glyph)	(FIELD_PREP(UNI_DIR_BITS, (dir)) | \
++#define UNI(plane, dir, row, glyph) (FIELD_PREP(UNI_PLANE_BITS, (plane)) | \
++				 FIELD_PREP(UNI_DIR_BITS, (dir)) | \
+ 				 FIELD_PREP(UNI_ROW_BITS, (row)) | \
+ 				 FIELD_PREP(UNI_GLYPH_BITS, (glyph)))
+ 
+ /**
+  * struct uni_pagedict - unicode directory
+  *
+- * @uni_pgdir: 32*32*64 table with glyphs
++ * @uni_plane: 32*32*32*64 table with glyphs
++ * @count: Highest glyph number in this structure, plus one
+  * @refcount: reference count of this structure
+  * @sum: checksum
+  * @inverse_translations: best-effort inverse mapping
+  * @inverse_trans_unicode: best-effort inverse mapping to unicode
+  */
+ struct uni_pagedict {
+-	u16		**uni_pgdir[UNI_DIRS];
++	u1632		***uni_plane[UNI_PLANES];
++	u32		count;
+ 	unsigned long	refcount;
+ 	unsigned long	sum;
+ 	unsigned char	*inverse_translations[LAST_MAP + 1];
+-	u16		*inverse_trans_unicode;
++	u1632		*inverse_trans_unicode;
+ };
+ 
+ static struct uni_pagedict *dflt;
+ 
+ static void set_inverse_transl(struct vc_data *conp, struct uni_pagedict *dict,
+-	       enum translation_map m)
++			       enum translation_map m)
+ {
+-	unsigned short *t = translations[m];
++	u1632 *t = translations[m];
+ 	unsigned char *inv;
+ 
+ 	if (!dict)
+ 		return;
+ 	inv = dict->inverse_translations[m];
+ 
+-	if (!inv) {
+-		inv = dict->inverse_translations[m] = kmalloc(MAX_GLYPH,
+-				GFP_KERNEL);
+-		if (!inv)
+-			return;
+-	}
+-	memset(inv, 0, MAX_GLYPH);
++	kvfree(inv);
++	inv = dict->inverse_translations[m] =
++		kvzalloc(dict->count, GFP_KERNEL);
++	if (!inv)
++		return;
+ 
+ 	for (unsigned int ch = 0; ch < ARRAY_SIZE(translations[m]); ch++) {
+ 		int glyph = conv_uni_to_pc(conp, t[ch]);
+-		if (glyph >= 0 && glyph < MAX_GLYPH && inv[glyph] < 32) {
++		if (glyph >= 0 && glyph < dict->count && inv[glyph] < 32) {
+ 			/* prefer '-' above SHY etc. */
+ 			inv[glyph] = ch;
+ 		}
+@@ -252,39 +266,47 @@ static void set_inverse_transl(struct vc
+ 
+ static void set_inverse_trans_unicode(struct uni_pagedict *dict)
+ {
+-	unsigned int d, r, g;
+-	u16 *inv;
++	unsigned int p, d, r, g;
++	u1632 *inv;
+ 
+ 	if (!dict)
+ 		return;
+ 
+ 	inv = dict->inverse_trans_unicode;
+-	if (!inv) {
+-		inv = dict->inverse_trans_unicode = kmalloc_array(MAX_GLYPH,
+-				sizeof(*inv), GFP_KERNEL);
+-		if (!inv)
+-			return;
+-	}
+-	memset(inv, 0, MAX_GLYPH * sizeof(*inv));
++	kvfree(inv);
++	inv = dict->inverse_trans_unicode =
++		kvcalloc(dict->count, sizeof(*inv), GFP_KERNEL);
++	if (!inv)
++		return;
+ 
+-	for (d = 0; d < UNI_DIRS; d++) {
+-		u16 **dir = dict->uni_pgdir[d];
+-		if (!dir)
++	for (p = 0; p < UNI_PLANES; p++) {
++		u1632 ***plane = dict->uni_plane[p];
++
++		if (!plane)
+ 			continue;
+-		for (r = 0; r < UNI_DIR_ROWS; r++) {
+-			u16 *row = dir[r];
+-			if (!row)
++		for (d = 0; d < UNI_PLANE_DIRS; d++) {
++			u1632 **dir = plane[d];
++
++			if (!dir)
+ 				continue;
+-			for (g = 0; g < UNI_ROW_GLYPHS; g++) {
+-				u16 glyph = row[g];
+-				if (glyph < MAX_GLYPH && inv[glyph] < 32)
+-					inv[glyph] = UNI(d, r, g);
++			for (r = 0; r < UNI_DIR_ROWS; r++) {
++				u1632 *row = dir[r];
++
++				if (!row)
++					continue;
++				for (g = 0; g < UNI_ROW_GLYPHS; g++) {
++					u1632 glyph = row[g];
++
++					if (glyph < dict->count &&
++					    inv[glyph] < 32)
++						inv[glyph] = UNI(p, d, r, g);
++				}
+ 			}
+ 		}
+ 	}
+ }
+ 
+-unsigned short *set_translate(enum translation_map m, struct vc_data *vc)
++u1632 *set_translate(enum translation_map m, struct vc_data *vc)
+ {
+ 	inv_translate[vc->vc_num] = m;
+ 	return translations[m];
+@@ -297,18 +319,19 @@ unsigned short *set_translate(enum trans
+  *    was active.
+  * Still, it is now possible to a certain extent to cut and paste non-ASCII.
+  */
+-u16 inverse_translate(const struct vc_data *conp, u16 glyph, bool use_unicode)
++u1632 inverse_translate(const struct vc_data *conp, u1632 glyph,
++			bool use_unicode)
+ {
+ 	struct uni_pagedict *p;
+ 	enum translation_map m;
+ 
+-	if (glyph >= MAX_GLYPH)
+-		return 0;
+-
+ 	p = *conp->uni_pagedict_loc;
+ 	if (!p)
+ 		return glyph;
+ 
++	if (glyph >= p->count)
++		return 0;
++
+ 	if (use_unicode) {
+ 		if (!p->inverse_trans_unicode)
+ 			return glyph;
+@@ -362,7 +385,8 @@ int con_set_trans_old(unsigned char __us
+ 	}
+ 
+ 	guard(console_lock)();
+-	memcpy(translations[USER_MAP], inbuf, sizeof(inbuf));
++	for (i = 0; i < ARRAY_SIZE(inbuf); i++)
++		translations[USER_MAP][i] = inbuf[i];
+ 	update_user_maps();
+ 
+ 	return 0;
+@@ -371,7 +395,7 @@ int con_set_trans_old(unsigned char __us
+ int con_get_trans_old(unsigned char __user * arg)
+ {
+ 	int i, ch;
+-	unsigned short *p = translations[USER_MAP];
++	u1632 *p = translations[USER_MAP];
+ 	unsigned char outbuf[E_TABSZ];
+ 
+ 	scoped_guard(console_lock)
+@@ -386,12 +410,14 @@ int con_get_trans_old(unsigned char __us
+ int con_set_trans_new(ushort __user * arg)
+ {
+ 	unsigned short inbuf[E_TABSZ];
++	unsigned int i;
+ 
+ 	if (copy_from_user(inbuf, arg, sizeof(inbuf)))
+ 		return -EFAULT;
+ 
+ 	guard(console_lock)();
+-	memcpy(translations[USER_MAP], inbuf, sizeof(inbuf));
++	for (i = 0; i < ARRAY_SIZE(inbuf); i++)
++		translations[USER_MAP][i] = inbuf[i];
+ 	update_user_maps();
+ 
+ 	return 0;
+@@ -400,9 +426,11 @@ int con_set_trans_new(ushort __user * ar
+ int con_get_trans_new(ushort __user * arg)
+ {
+ 	unsigned short outbuf[E_TABSZ];
++	unsigned int i;
+ 
+ 	scoped_guard(console_lock)
+-		memcpy(outbuf, translations[USER_MAP], sizeof(outbuf));
++		for (i = 0; i < ARRAY_SIZE(outbuf); i++)
++			outbuf[i] = translations[USER_MAP][i];
+ 
+ 	return copy_to_user(arg, outbuf, sizeof(outbuf)) ? -EFAULT : 0;
+ }
+@@ -410,39 +438,46 @@ int con_get_trans_new(ushort __user * ar
+ /*
+  * Unicode -> current font conversion
+  *
+- * A font has at most 512 chars, usually 256.
++ * A font has at most 512 chars (2026-01: no longer true), usually 256.
+  * But one font position may represent several Unicode chars.
+  * A hashtable is somewhat of a pain to deal with, so use a
+  * "paged table" instead.  Simulation has shown the memory cost of
+- * this 3-level paged table scheme to be comparable to a hash table.
++ * this 4-level paged table scheme to be comparable to a hash table.
+  */
+ 
+-extern u8 dfont_unicount[];	/* Defined in console_defmap.c */
+-extern u16 dfont_unitable[];
+-
+ static void con_release_unimap(struct uni_pagedict *dict)
+ {
+-	unsigned int d, r;
++	unsigned int p, d, r;
+ 
+ 	if (dict == dflt)
+ 		dflt = NULL;
+ 
+-	for (d = 0; d < UNI_DIRS; d++) {
+-		u16 **dir = dict->uni_pgdir[d];
+-		if (dir != NULL) {
+-			for (r = 0; r < UNI_DIR_ROWS; r++)
+-				kfree(dir[r]);
+-			kfree(dir);
++	for (p = 0; p < UNI_PLANES; p++) {
++		u1632 ***plane = dict->uni_plane[p];
++
++		if (plane != NULL) {
++			for (d = 0; d < UNI_PLANE_DIRS; d++) {
++				u1632 **dir = plane[d];
++
++				if (dir != NULL) {
++					for (r = 0; r < UNI_DIR_ROWS; r++)
++						if (dir[r] != NULL)
++							kfree(dir[r]);
++					kfree(dir);
++				}
++				plane[d] = NULL;
++			}
++			kfree(plane);
++			dict->uni_plane[p] = NULL;
+ 		}
+-		dict->uni_pgdir[d] = NULL;
+ 	}
+ 
+ 	for (r = 0; r < ARRAY_SIZE(dict->inverse_translations); r++) {
+-		kfree(dict->inverse_translations[r]);
++		kvfree(dict->inverse_translations[r]);
+ 		dict->inverse_translations[r] = NULL;
+ 	}
+ 
+-	kfree(dict->inverse_trans_unicode);
++	kvfree(dict->inverse_trans_unicode);
+ 	dict->inverse_trans_unicode = NULL;
+ }
+ 
+@@ -464,7 +499,7 @@ void con_free_unimap(struct vc_data *vc)
+ static int con_unify_unimap(struct vc_data *conp, struct uni_pagedict *dict1)
+ {
+ 	struct uni_pagedict *dict2;
+-	unsigned int cons, d, r;
++	unsigned int cons, p, d, r;
+ 
+ 	for (cons = 0; cons < MAX_NR_CONSOLES; cons++) {
+ 		if (!vc_cons_allocated(cons))
+@@ -472,26 +507,39 @@ static int con_unify_unimap(struct vc_da
+ 		dict2 = *vc_cons[cons].d->uni_pagedict_loc;
+ 		if (!dict2 || dict2 == dict1 || dict2->sum != dict1->sum)
+ 			continue;
+-		for (d = 0; d < UNI_DIRS; d++) {
+-			u16 **dir1 = dict1->uni_pgdir[d];
+-			u16 **dir2 = dict2->uni_pgdir[d];
+-			if (!dir1 && !dir2)
++		for (p = 0; p < UNI_PLANES; p++) {
++			u1632 ***plane1 = dict1->uni_plane[p];
++			u1632 ***plane2 = dict2->uni_plane[p];
++
++			if (!plane1 && !plane2)
+ 				continue;
+-			if (!dir1 || !dir2)
++			if (!plane1 || !plane2)
+ 				break;
+-			for (r = 0; r < UNI_DIR_ROWS; r++) {
+-				if (!dir1[r] && !dir2[r])
++			for (d = 0; d < UNI_PLANE_DIRS; d++) {
++				u1632 **dir1 = plane1[d];
++				u1632 **dir2 = plane2[d];
++
++				if (!dir1 && !dir2)
+ 					continue;
+-				if (!dir1[r] || !dir2[r])
++				if (!dir1 || !dir2)
+ 					break;
+-				if (memcmp(dir1[r], dir2[r], UNI_ROW_GLYPHS *
+-							sizeof(*dir1[r])))
++				for (r = 0; r < UNI_DIR_ROWS; r++) {
++					if (!dir1[r] && !dir2[r])
++						continue;
++					if (!dir1[r] || !dir2[r])
++						break;
++					if (memcmp(dir1[r], dir2[r],
++						   UNI_ROW_GLYPHS *
++						   sizeof(*dir1[r])))
++						break;
++				}
++				if (r < UNI_DIR_ROWS)
+ 					break;
+ 			}
+-			if (r < UNI_DIR_ROWS)
++			if (d < UNI_PLANE_DIRS)
+ 				break;
+ 		}
+-		if (d == UNI_DIRS) {
++		if (p == UNI_PLANES) {
+ 			dict2->refcount++;
+ 			*conp->uni_pagedict_loc = dict2;
+ 			con_release_unimap(dict1);
+@@ -503,15 +551,24 @@ static int con_unify_unimap(struct vc_da
+ }
+ 
+ static int
+-con_insert_unipair(struct uni_pagedict *p, u_short unicode, u_short fontpos)
++con_insert_unipair(struct uni_pagedict *p, u1632 unicode, u1632 fontpos)
+ {
+-	u16 **dir, *row;
++	u1632 ***plane, **dir, *row;
+ 	unsigned int n;
+ 
++	n = UNI_PLANE(unicode);
++	plane = p->uni_plane[n];
++	if (!plane) {
++		plane = p->uni_plane[n] = kcalloc
++			(UNI_PLANE_DIRS, sizeof(*plane), GFP_KERNEL);
++		if (!plane)
++			return -ENOMEM;
++	}
++
+ 	n = UNI_DIR(unicode);
+-	dir = p->uni_pgdir[n];
++	dir = plane[n];
+ 	if (!dir) {
+-		dir = p->uni_pgdir[n] = kcalloc(UNI_DIR_ROWS, sizeof(*dir),
++		dir = plane[n] = kcalloc(UNI_DIR_ROWS, sizeof(*dir),
+ 				GFP_KERNEL);
+ 		if (!dir)
+ 			return -ENOMEM;
+@@ -529,6 +586,8 @@ con_insert_unipair(struct uni_pagedict *
+ 	}
+ 
+ 	row[UNI_GLYPH(unicode)] = fontpos;
++	if (fontpos >= p->count && fontpos < MAX_GLYPH)
++		p->count = fontpos + 1;
+ 
+ 	p->sum += (fontpos << 20U) + unicode;
+ 
+@@ -561,6 +620,7 @@ static int con_do_clear_unimap(struct vc
+ 		return con_allocate_new(vc);
+ 
+ 	old->sum = 0;
++	old->count = 0;
+ 	con_release_unimap(old);
+ 
+ 	return 0;
+@@ -573,12 +633,12 @@ int con_clear_unimap(struct vc_data *vc)
+ }
+ 
+ static struct uni_pagedict *con_unshare_unimap(struct vc_data *vc,
+-		struct uni_pagedict *old)
++					       struct uni_pagedict *old)
+ {
+ 	struct uni_pagedict *new;
+-	unsigned int d, r, g;
++	unsigned int p, d, r, g;
+ 	int ret;
+-	u16 uni = 0;
++	u32 uni = 0;
+ 
+ 	ret = con_allocate_new(vc);
+ 	if (ret)
+@@ -587,63 +647,70 @@ static struct uni_pagedict *con_unshare_
+ 	new = *vc->uni_pagedict_loc;
+ 
+ 	/*
+-	 * uni_pgdir is a 32*32*64 table with rows allocated when its first
++	 * uni_plane is a 32*32*32*64 table with a row allocated when its first
+ 	 * entry is added. The unicode value must still be incremented for
+ 	 * empty rows. We are copying entries from "old" to "new".
+ 	 */
+-	for (d = 0; d < UNI_DIRS; d++) {
+-		u16 **dir = old->uni_pgdir[d];
+-		if (!dir) {
++	for (p = 0; p < UNI_PLANES; p++) {
++		u1632 ***plane = old->uni_plane[p];
++
++		if (!plane) {
+ 			/* Account for empty table */
+-			uni += UNI_DIR_ROWS * UNI_ROW_GLYPHS;
++			uni += UNI_PLANE_DIRS * UNI_DIR_ROWS * UNI_ROW_GLYPHS;
+ 			continue;
+ 		}
+ 
+-		for (r = 0; r < UNI_DIR_ROWS; r++) {
+-			u16 *row = dir[r];
+-			if (!row) {
+-				/* Account for row of 64 empty entries */
+-				uni += UNI_ROW_GLYPHS;
++		for (d = 0; d < UNI_PLANE_DIRS; d++) {
++			u1632 **dir = plane[d];
++
++			if (!dir) {
++				/* Account for empty table */
++				uni += UNI_DIR_ROWS * UNI_ROW_GLYPHS;
+ 				continue;
+ 			}
+ 
+-			for (g = 0; g < UNI_ROW_GLYPHS; g++, uni++) {
+-				if (row[g] == 0xffff)
++			for (r = 0; r < UNI_DIR_ROWS; r++) {
++				u1632 *row = dir[r];
++
++				if (!row) {
++					/* Account for row of 64 empty entries */
++					uni += UNI_ROW_GLYPHS;
+ 					continue;
+-				/*
+-				 * Found one, copy entry for unicode uni with
+-				 * fontpos value row[g].
+-				 */
+-				ret = con_insert_unipair(new, uni, row[g]);
+-				if (ret) {
+-					old->refcount++;
+-					*vc->uni_pagedict_loc = old;
+-					con_release_unimap(new);
+-					kfree(new);
+-					return ERR_PTR(ret);
++				}
++
++				for (g = 0; g < UNI_ROW_GLYPHS; g++, uni++) {
++					if (row[g] == (u1632)~0)
++						continue;
++					/*
++					 * Found one, copy entry for unicode
++					 * uni with fontpos value row[g].
++					 */
++					ret = con_insert_unipair(new, uni,
++								 row[g]);
++					if (ret) {
++						old->refcount++;
++						*vc->uni_pagedict_loc = old;
++						con_release_unimap(new);
++						kfree(new);
++						return ERR_PTR(ret);
++					}
+ 				}
+ 			}
+ 		}
+ 	}
+-
+ 	return new;
+ }
+ 
+-int con_set_unimap(struct vc_data *vc, ushort ct, struct unipair __user *list)
++int con_set_unimap(struct vc_data *vc, u32 ct, struct unipair8_21 *list)
+ {
+-	struct uni_pagedict *dict;
+-	struct unipair *plist;
+ 	int err = 0;
++	struct uni_pagedict *dict;
++	struct unipair8_21 *plist;
+ 
+ 	if (!ct)
+ 		return 0;
+ 
+-	struct unipair *unilist __free(kvfree) = vmemdup_array_user(list, ct, sizeof(*unilist));
+-	if (IS_ERR(unilist))
+-		return PTR_ERR(unilist);
+-
+ 	guard(console_lock)();
+-
+ 	/* Save original vc_unipagdir_loc in case we allocate a new one */
+ 	dict = *vc->uni_pagedict_loc;
+ 	if (!dict)
+@@ -660,7 +727,8 @@ int con_set_unimap(struct vc_data *vc, u
+ 	/*
+ 	 * Insert user specified unicode pairs into new table.
+ 	 */
+-	for (plist = unilist; ct; ct--, plist++) {
++	err = 0;
++	for (plist = list; ct; ct--, plist++) {
+ 		int err1 = con_insert_unipair(dict, plist->unicode, plist->fontpos);
+ 		if (err1)
+ 			err = err1;
+@@ -769,55 +837,70 @@ EXPORT_SYMBOL(con_copy_unimap);
+  *	Read the console unicode data for this console. Called from the ioctl
+  *	handlers.
+  */
+-int con_get_unimap(struct vc_data *vc, ushort ct, ushort __user *uct,
+-		struct unipair __user *list)
++int con_get_unimap(struct vc_data *vc, u32 ct, u1632 *uct,
++		   struct unipair8_21 *list)
+ {
+-	ushort ect;
++	u1632 ect;
+ 	struct uni_pagedict *dict;
+-	unsigned int d, r, g;
++	unsigned int p, d, r, g;
++	int ret = 0;
+ 
+-	struct unipair *unilist __free(kvfree) = kvmalloc_objs(*unilist, ct,
+-							       GFP_KERNEL);
+-	if (!unilist)
+-		return -ENOMEM;
++	scoped_guard (console_lock) {
+ 
+-	scoped_guard(console_lock) {
+ 		ect = 0;
+ 		dict = *vc->uni_pagedict_loc;
+ 		if (!dict)
+ 			break;
+ 
+-		for (d = 0; d < UNI_DIRS; d++) {
+-			u16 **dir = dict->uni_pgdir[d];
+-			if (!dir)
++		for (p = 0; p < UNI_PLANES; p++) {
++			u1632 ***plane = dict->uni_plane[p];
++
++			if (!plane)
+ 				continue;
+ 
+-			for (r = 0; r < UNI_DIR_ROWS; r++) {
+-				u16 *row = dir[r];
+-				if (!row)
++			for (d = 0; d < UNI_PLANE_DIRS; d++) {
++				u1632 **dir = plane[d];
++
++				if (!dir)
+ 					continue;
+ 
+-				for (g = 0; g < UNI_ROW_GLYPHS; g++, row++) {
+-					if (*row >= MAX_GLYPH)
++				for (r = 0; r < UNI_DIR_ROWS; r++) {
++					u1632 *row = dir[r];
++
++					if (!row)
+ 						continue;
+-					if (ect < ct) {
+-						unilist[ect].unicode = UNI(d, r, g);
+-						unilist[ect].fontpos = *row;
++
++					for (g = 0; g < UNI_ROW_GLYPHS; g++, row++) {
++						if (*row >= dict->count)
++							continue;
++						if (ect < ct) {
++#ifndef CONFIG_FB_GLYPH_21BIT
++							if ((p || *row > 0xffff)) {
++								ret = -EINVAL;
++								goto unlock;
++							}
++#endif
++							if (list) {
++								list[ect].unicode = UNI(p, d, r, g);
++								list[ect].fontpos = *row;
++							}
++						}
++						ect++;
+ 					}
+-					ect++;
+ 				}
+ 			}
+ 		}
+-	}
+-
+-	if (copy_to_user(list, unilist, min(ect, ct) * sizeof(*unilist)))
+-		return -EFAULT;
+-	if (put_user(ect, uct))
+-		return -EFAULT;
+-	if (ect > ct)
+-		return -ENOMEM;
+-
+-	return 0;
++#ifndef CONFIG_FB_GLYPH_21BIT
++unlock:
++		;
++#endif
++	}
++	*uct = ect;
++	/* NOTE: For the correct functioning of the program setfont, it is
++	 * critical that -ENOMEM, not 0, is returned when ct is zero.  ACM,
++	 * 2025-02-12.
++	 */
++	return ret ? ret : (ect <= ct) ? 0 : -ENOMEM;
+ }
+ 
+ /*
+@@ -850,38 +933,54 @@ int conv_uni_to_8bit(u32 uni)
+ int conv_uni_to_pc(struct vc_data *conp, long ucs)
+ {
+ 	struct uni_pagedict *dict;
+-	u16 **dir, *row, glyph;
++	u1632 ***plane, **dir, *row, glyph;
+ 
+-	/* Only 16-bit codes supported at this time */
+-	if (ucs > 0xffff)
+-		return -4;		/* Not found */
++	if (ucs > MAX_UNICODE)
++		return -4;	/* Not found */
+ 	else if (ucs < 0x20)
+ 		return -1;		/* Not a printable character */
++	else if (ucs == 0xfeff || (ucs >= 0x200b && ucs <= 0x200f))
++		return -2;			/* Zero-width space */
+ 	/*
+ 	 * UNI_DIRECT_BASE indicates the start of the region in the User Zone
+ 	 * which always has a 1:1 mapping to the currently loaded font.  The
+-	 * UNI_DIRECT_MASK indicates the bit span of the region.
++	 * UNI_DIRECT_MASK indicates the bit span of the region.  With 21-bit
++	 * glyphs, characters in the font come first: icon fonts use this region.
+ 	 */
++#ifndef CONFIG_FB_GLYPH_21BIT
+ 	else if ((ucs & ~UNI_DIRECT_MASK) == UNI_DIRECT_BASE)
+ 		return ucs & UNI_DIRECT_MASK;
++#endif
+ 
+ 	dict = *conp->uni_pagedict_loc;
+ 	if (!dict)
+ 		return -3;
+ 
+-	dir = dict->uni_pgdir[UNI_DIR(ucs)];
++	plane = dict->uni_plane[UNI_PLANE(ucs)];
++	if (!plane)
++		goto direct;
++
++	dir = plane[UNI_DIR(ucs)];
+ 	if (!dir)
+-		return -4;
++		goto direct;
+ 
+ 	row = dir[UNI_ROW(ucs)];
+ 	if (!row)
+-		return -4;
++		goto direct;
+ 
+ 	glyph = row[UNI_GLYPH(ucs)];
+ 	if (glyph >= MAX_GLYPH)
+-		return -4;
++		goto direct;
+ 
+ 	return glyph;
++
++direct:
++	/* charcount is 0 before there is a font */
++	if ((ucs & ~UNI_DIRECT_MASK) == UNI_DIRECT_BASE &&
++	    (!conp->vc_font.charcount ||
++	     (ucs & UNI_DIRECT_MASK) < conp->vc_font.charcount))
++		return ucs & UNI_DIRECT_MASK;
++	return -4;
+ }
+ 
+ /*
+@@ -898,4 +997,3 @@ console_map_init(void)
+ 		if (vc_cons_allocated(i) && !*vc_cons[i].d->uni_pagedict_loc)
+ 			con_set_default_unimap(vc_cons[i].d);
+ }
+-
+--- a/drivers/tty/vt/keyboard.c
++++ b/drivers/tty/vt/keyboard.c
+@@ -25,7 +25,6 @@
+ 
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
+-#include <linux/consolemap.h>
+ #include <linux/init.h>
+ #include <linux/input.h>
+ #include <linux/jiffies.h>
+@@ -46,6 +45,7 @@
+ #include <linux/tty.h>
+ #include <linux/uaccess.h>
+ #include <linux/vt_kern.h>
++#include <linux/consolemap.h>
+ 
+ #include <asm/irq_regs.h>
+ 
+--- a/drivers/tty/vt/selection.c
++++ b/drivers/tty/vt/selection.c
+@@ -48,13 +48,15 @@ static struct vc_selection {
+ 	.start = -1,
+ };
+ 
++static unsigned int size_row;
++
+ /* clear_selection, highlight and highlight_pointer can be called
+    from interrupt (via scrollback/front) */
+ 
+ /* set reverse video on characters s-e of console with selection. */
+ static inline void highlight(const int s, const int e)
+ {
+-	invert_screen(vc_sel.cons, s, e-s+2, true);
++	invert_screen(vc_sel.cons, s, e-s + GLYPH_SZ, true);
+ }
+ 
+ /* use complementary color to show the pointer */
+@@ -67,7 +69,7 @@ static u32
+ sel_pos(int n, bool unicode)
+ {
+ 	if (unicode)
+-		return screen_glyph_unicode(vc_sel.cons, n / 2);
++		return screen_glyph_unicode(vc_sel.cons, n / GLYPH_SZ);
+ 	return inverse_translate(vc_sel.cons, screen_glyph(vc_sel.cons, n),
+ 			false);
+ }
+@@ -136,7 +138,7 @@ int sel_loadlut(u32 __user *lut)
+ /* does screen address p correspond to character at LH/RH edge of screen? */
+ static inline int atedge(const int p, int size_row)
+ {
+-	return (!(p % size_row)	|| !((p + 2) % size_row));
++	return (!(p % size_row)	|| !((p + GLYPH_SZ) % size_row));
+ }
+ 
+ /* stores the char in UTF8 and returns the number of bytes used (1-4) */
+@@ -214,8 +216,8 @@ static int vc_selection_store_chars(stru
+ 
+ 	/* Allocate a new buffer before freeing the old one ... */
+ 	/* chars can take up to 4 bytes with unicode */
+-	bp = kmalloc_array((vc_sel.end - vc_sel.start) / 2 + 1, unicode ? 4 : 1,
+-			   GFP_KERNEL | __GFP_NOWARN);
++	bp = kmalloc_array((vc_sel.end - vc_sel.start) / GLYPH_SZ + 1,
++			   unicode ? 4 : 1, GFP_KERNEL | __GFP_NOWARN);
+ 	if (!bp) {
+ 		printk(KERN_WARNING "selection: kmalloc() failed\n");
+ 		clear_selection();
+@@ -225,7 +227,7 @@ static int vc_selection_store_chars(stru
+ 	vc_sel.buffer = bp;
+ 
+ 	obp = bp;
+-	for (i = vc_sel.start; i <= vc_sel.end; i += 2) {
++	for (i = vc_sel.start; i <= vc_sel.end; i += GLYPH_SZ) {
+ 		u32 c = sel_pos(i, unicode);
+ 		if (unicode)
+ 			bp += store_utf8(c, bp);
+@@ -233,7 +235,7 @@ static int vc_selection_store_chars(stru
+ 			*bp++ = c;
+ 		if (!is_space_on_vt(c))
+ 			obp = bp;
+-		if (!((i + 2) % vc->vc_size_row)) {
++		if (!((i + GLYPH_SZ) % size_row)) {
+ 			/* strip trailing blanks from line and add newline,
+ 			   unless non-space at end of line. */
+ 			if (obp != bp) {
+@@ -261,7 +263,7 @@ static int vc_do_selection(struct vc_dat
+ 		break;
+ 	case TIOCL_SELWORD:	/* word-by-word selection */
+ 		spc = is_space_on_vt(sel_pos(ps, unicode));
+-		for (new_sel_start = ps; ; ps -= 2) {
++		for (new_sel_start = ps; ; ps -= GLYPH_SZ) {
+ 			if ((spc && !is_space_on_vt(sel_pos(ps, unicode))) ||
+ 			    (!spc && !inword(sel_pos(ps, unicode))))
+ 				break;
+@@ -271,19 +273,19 @@ static int vc_do_selection(struct vc_dat
+ 		}
+ 
+ 		spc = is_space_on_vt(sel_pos(pe, unicode));
+-		for (new_sel_end = pe; ; pe += 2) {
++		for (new_sel_end = pe; ; pe += GLYPH_SZ) {
+ 			if ((spc && !is_space_on_vt(sel_pos(pe, unicode))) ||
+ 			    (!spc && !inword(sel_pos(pe, unicode))))
+ 				break;
+ 			new_sel_end = pe;
+-			if (!((pe + 2) % vc->vc_size_row))
++			if (!((pe + GLYPH_SZ) % size_row))
+ 				break;
+ 		}
+ 		break;
+ 	case TIOCL_SELLINE:	/* line-by-line selection */
+-		new_sel_start = rounddown(ps, vc->vc_size_row);
+-		new_sel_end = rounddown(pe, vc->vc_size_row) +
+-			vc->vc_size_row - 2;
++		new_sel_start = rounddown(ps, size_row);
++		new_sel_end = rounddown(pe, size_row) +
++			size_row - GLYPH_SZ;
+ 		break;
+ 	case TIOCL_SELPOINTER:
+ 		highlight_pointer(pe);
+@@ -298,8 +300,8 @@ static int vc_do_selection(struct vc_dat
+ 	/* select to end of line if on trailing space */
+ 	if (new_sel_end > new_sel_start &&
+ 		!atedge(new_sel_end, vc->vc_size_row) &&
+-		is_space_on_vt(sel_pos(new_sel_end, unicode))) {
+-		for (pe = new_sel_end + 2; ; pe += 2)
++	    is_space_on_vt(sel_pos(new_sel_end, unicode))) {
++		for (pe = new_sel_end + GLYPH_SZ; ; pe += GLYPH_SZ)
+ 			if (!is_space_on_vt(sel_pos(pe, unicode)) ||
+ 			    atedge(pe, vc->vc_size_row))
+ 				break;
+@@ -313,16 +315,16 @@ static int vc_do_selection(struct vc_dat
+ 		if (new_sel_end == vc_sel.end)	/* no action required */
+ 			return 0;
+ 		else if (new_sel_end > vc_sel.end)	/* extend to right */
+-			highlight(vc_sel.end + 2, new_sel_end);
++			highlight(vc_sel.end + GLYPH_SZ, new_sel_end);
+ 		else				/* contract from right */
+-			highlight(new_sel_end + 2, vc_sel.end);
++			highlight(new_sel_end + GLYPH_SZ, vc_sel.end);
+ 	}
+ 	else if (new_sel_end == vc_sel.end)
+ 	{
+ 		if (new_sel_start < vc_sel.start) /* extend to left */
+-			highlight(new_sel_start, vc_sel.start - 2);
++			highlight(new_sel_start, vc_sel.start - GLYPH_SZ);
+ 		else				/* contract from left */
+-			highlight(vc_sel.start, new_sel_start - 2);
++			highlight(vc_sel.start, new_sel_start - GLYPH_SZ);
+ 	}
+ 	else	/* some other case; start selection from scratch */
+ 	{
+@@ -340,6 +342,7 @@ static int vc_selection(struct vc_data *
+ {
+ 	int ps, pe;
+ 
++	size_row = vc->vc_size_row;
+ 	poke_blanked_console();
+ 
+ 	if (v->sel_mode == TIOCL_SELCLEAR) {
+@@ -360,8 +363,8 @@ static int vc_selection(struct vc_data *
+ 		return 0;
+ 	}
+ 
+-	ps = v->ys * vc->vc_size_row + (v->xs << 1);
+-	pe = v->ye * vc->vc_size_row + (v->xe << 1);
++	ps = v->ys * size_row + (v->xs * GLYPH_SZ);
++	pe = v->ye * size_row + (v->xe * GLYPH_SZ);
+ 	if (ps > pe)	/* make vc_sel.start <= vc_sel.end */
+ 		swap(ps, pe);
+ 
+--- a/drivers/tty/vt/vc_screen.c
++++ b/drivers/tty/vt/vc_screen.c
+@@ -199,6 +199,8 @@ static struct vc_data *vcs_vc(struct ino
+ 
+ /**
+  * vcs_size - return size for a VC in @vc
++ * The size is the number of bytes required by a buffer reading to/writing from
++ * the entire device.
+  * @vc: which VC
+  * @attr: does it use attributes?
+  * @unicode: is it unicode?
+@@ -211,16 +213,15 @@ static int vcs_size(const struct vc_data
+ 
+ 	WARN_CONSOLE_UNLOCKED();
+ 
+-	size = vc->vc_rows * vc->vc_cols;
+-
+-	if (attr) {
+-		if (unicode)
+-			return -EOPNOTSUPP;
+-
+-		size = 2 * size + HEADER_SIZE;
+-	} else if (unicode)
+-		size *= 4;
+-
++	if (attr && unicode)
++		return -EOPNOTSUPP;
++	else if (unicode)
++		size = (vc->vc_rows * vc->vc_cols) * 4;
++	else if (attr)
++		size = (vc->vc_rows * vc->vc_cols) * GLYPH_SZ +
++			HEADER_SIZE;
++	else
++		size = (vc->vc_rows * vc->vc_cols);
+ 	return size;
+ }
+ 
+@@ -270,6 +271,10 @@ static int vcs_read_buf_uni(struct vc_da
+ 	return 0;
+ }
+ 
++/*
++ * NOTE: This function returns the bottom 8 bits of the glyph for each pertinent
++ * screen character.  It is not very useful for a 9-bit or 21-bit glyph setup.
++ */
+ static void vcs_read_buf_noattr(const struct vc_data *vc, char *con_buf,
+ 		unsigned int pos, unsigned int count, bool viewed)
+ {
+@@ -281,7 +286,8 @@ static void vcs_read_buf_noattr(const st
+ 	pos += maxcol - col;
+ 
+ 	while (count-- > 0) {
+-		*con_buf++ = (vcs_scr_readw(vc, org++) & 0xff);
++		*con_buf++ = (vcs_scr_readw(vc, org) & 0xff);
++		org += GLYPH_HW;
+ 		if (++col == maxcol) {
+ 			org = screen_pos(vc, pos, viewed);
+ 			col = 0;
+@@ -296,6 +302,7 @@ static unsigned int vcs_read_buf(const s
+ {
+ 	u16 *org, *con_buf16;
+ 	unsigned int col, maxcol = vc->vc_cols;
++	unsigned int sz = GLYPH_SZ;
+ 	unsigned int filled = count;
+ 
+ 	if (pos < HEADER_SIZE) {
+@@ -305,7 +312,9 @@ static unsigned int vcs_read_buf(const s
+ 		getconsxy(vc, con_buf + 2);
+ 
+ 		*skip += pos;
+-		count += pos;
++		count += pos;	/* COUNT is now the byte offset of the end
++				 * position from the start of the header.
++				 */
+ 		if (count > CON_BUF_SIZE) {
+ 			count = CON_BUF_SIZE;
+ 			filled = count - pos;
+@@ -313,40 +322,60 @@ static unsigned int vcs_read_buf(const s
+ 
+ 		/* Advance state pointers and move on. */
+ 		count -= min(HEADER_SIZE, count);
++		/* COUNT is now a count of the number of bytes after the
++		 * header to be read.
++		 */
+ 		pos = HEADER_SIZE;
+ 		con_buf += HEADER_SIZE;
+ 		/* If count >= 0, then pos is even... */
+-	} else if (pos & 1) {
++	} else if (pos & (sz - 1)) {
+ 		/*
+-		 * Skip first byte for output if start address is odd. Update
+-		 * region sizes up/down depending on free space in buffer.
++		 * Skip any unaligned bytes for output if the start address
++		 * is not on a glyph boundary.  Update region sizes up/down
++		 * depending on free space in buffer.
++		 */
++		(*skip) += (pos & (sz - 1));
++		if (count + (pos & (sz - 1)) <= CON_BUF_SIZE)
++			count += (pos & (sz - 1));
++		/* COUNT is now the number of bytes to be read starting at
++		 * the whole character at or before POS.
+ 		 */
+-		(*skip)++;
+-		if (count < CON_BUF_SIZE)
+-			count++;
+ 		else
+-			filled--;
++			filled -= (pos & (sz - 1));
+ 	}
+ 
+ 	if (!count)
+ 		return filled;
+ 
+ 	pos -= HEADER_SIZE;
+-	pos /= 2;
++	pos /= sz;
+ 	col = pos % maxcol;
+ 
+ 	org = screen_pos(vc, pos, viewed);
+ 	pos += maxcol - col;
++	/* From now on, POS is the offset from the start of the screen in
++	 * characters of the next end of line.
++	 */
+ 
+ 	/*
+ 	 * Buffer has even length, so we can always copy character + attribute.
+-	 * We do not copy last byte to userspace if count is odd.
++	 * We will not copy unaligned last bytes to userspace if count is not a
++	 * multiple of SZ.
++	 */
++	count = (count + sz - 1) / sz;
++	/* COUNT is now the number of screen characters to read, including any
++	 * leading/trailing bytes which the caller will discard.
+ 	 */
+-	count = (count + 1) / 2;
+ 	con_buf16 = (u16 *)con_buf;
+ 
+ 	while (count) {
+-		*con_buf16++ = vcs_scr_readw(vc, org++);
++#ifdef CONFIG_FB_GLYPH_21BIT
++		*(u32 *)con_buf16 = vcs_scr_readw(vc, org);
++#else
++		*con_buf16 = vcs_scr_readw(vc, org);
++#endif
++		con_buf16 += GLYPH_HW;
++		org += GLYPH_HW;
+ 		count--;
+ 		if (++col == maxcol) {
+ 			org = screen_pos(vc, pos, viewed);
+@@ -468,6 +497,10 @@ vcs_read(struct file *file, char __user
+ 	return ret;
+ }
+ 
++/*
++ * NOTE: This function writes the bottom 8-bits of the glyph code into the
++ * screen buffer.  It is not very useful for 9-bit or 21-bit glyphs.
++ */
+ static u16 *vcs_write_buf_noattr(struct vc_data *vc, const char *con_buf,
+ 		unsigned int pos, unsigned int count, bool viewed, u16 **org0)
+ {
+@@ -479,12 +512,17 @@ static u16 *vcs_write_buf_noattr(struct
+ 	pos += maxcol - col;
+ 
+ 	while (count > 0) {
+-		unsigned char c = *con_buf++;
++		unsigned int c;
+ 
++		c = *con_buf++;
+ 		count--;
+ 		vcs_scr_writew(vc,
+-			       (vcs_scr_readw(vc, org) & 0xff00) | c, org);
+-		org++;
++			       ((vcs_scr_readw(vc, org) &
++				 (IS_ENABLED(CONFIG_FB_GLYPH_21BIT) ?
++				  vc->vc_attr_mask : ~0xffu)) |
++				(c & 0xff)),
++			       org);
++		org += GLYPH_HW;
+ 		if (++col == maxcol) {
+ 			org = screen_pos(vc, pos, viewed);
+ 			col = 0;
+@@ -495,25 +533,15 @@ static u16 *vcs_write_buf_noattr(struct
+ 	return org;
+ }
+ 
+-/*
+- * Compilers (gcc 10) are unable to optimize the swap in cpu_to_le16. So do it
+- * the poor man way.
+- */
+-static inline u16 vc_compile_le16(u8 hi, u8 lo)
+-{
+-#ifdef __BIG_ENDIAN
+-	return (lo << 8u) | hi;
+-#else
+-	return (hi << 8u) | lo;
+-#endif
+-}
+-
+ static u16 *vcs_write_buf(struct vc_data *vc, const char *con_buf,
+ 		unsigned int pos, unsigned int count, bool viewed, u16 **org0)
+ {
+ 	u16 *org;
+ 	unsigned int col, maxcol = vc->vc_cols;
+ 	unsigned char c;
++	unsigned int sz = GLYPH_SZ;
++	int i;
++	u8 lo_to_hi[4];
+ 
+ 	/* header */
+ 	if (pos < HEADER_SIZE) {
+@@ -532,35 +560,55 @@ static u16 *vcs_write_buf(struct vc_data
+ 		return NULL;
+ 
+ 	pos -= HEADER_SIZE;
+-	col = (pos/2) % maxcol;
++	col = (pos / sz) % maxcol;
+ 
+-	*org0 = org = screen_pos(vc, pos/2, viewed);
++	*org0 = org = screen_pos(vc, pos / sz, viewed);
+ 
+-	/* odd pos -- the first single character */
+-	if (pos & 1) {
+-		count--;
+-		c = *con_buf++;
+-		vcs_scr_writew(vc, vc_compile_le16(c, vcs_scr_readw(vc, org)),
+-				org);
+-		org++;
+-		pos++;
++	/* Unaligned bytes at start of buffer */
++	if (pos & (sz - 1)) {
++		u32 old_char = vcs_scr_readw(vc, org);
++		u32 new_char = 0;
++		int old_bytes = pos & (sz - 1);
++
++		for (i = 0; i < sz; i++, old_char >>= 8)
++			lo_to_hi[i] = old_char & 0xff;
++		for (i = old_bytes; i < sz && count; i++, count--) {
++			c = *con_buf++;
++			pos++;
++#ifdef __BIG_ENDIAN
++			lo_to_hi[sz - i - 1] = c;
++#else
++			lo_to_hi[i] = c;
++#endif
++		}
++		for (i = sz - 1; i >= 0; i--) {
++			new_char <<= 8;
++			new_char |= lo_to_hi[i];
++		}
++		vcs_scr_writew(vc, new_char, org);
++		org += GLYPH_HW;
+ 		if (++col == maxcol) {
+-			org = screen_pos(vc, pos/2, viewed);
++			org = screen_pos(vc, DIV_ROUND_UP(pos, sz), viewed);
+ 			col = 0;
+ 		}
+ 	}
+ 
+-	pos /= 2;
++	pos /= sz;
+ 	pos += maxcol - col;
+ 
+-	/* even pos -- handle attr+character pairs */
+-	while (count > 1) {
+-		unsigned short w;
++	/* aligned pos -- handle attr+character pairs */
++	while (count >= sz) {
++		unsigned int w;
+ 
++#ifdef CONFIG_FB_GLYPH_21BIT
++		w = get_unaligned(((unsigned int *)con_buf));
++#else
+ 		w = get_unaligned(((unsigned short *)con_buf));
+-		vcs_scr_writew(vc, w, org++);
+-		con_buf += 2;
+-		count -= 2;
++#endif
++		vcs_scr_writew(vc, w, org);
++		org += GLYPH_HW;
++		con_buf += sz;
++		count -= sz;
+ 		if (++col == maxcol) {
+ 			org = screen_pos(vc, pos, viewed);
+ 			col = 0;
+@@ -571,11 +619,28 @@ static u16 *vcs_write_buf(struct vc_data
+ 	if (!count)
+ 		return org;
+ 
+-	/* odd pos -- the remaining character */
+-	c = *con_buf++;
+-	vcs_scr_writew(vc, vc_compile_le16(vcs_scr_readw(vc, org) >> 8, c),
+-				org);
+-
++	/* Unaligned bytes at end of buffer */
++	{
++		u32 old_char = vcs_scr_readw(vc, org);
++		u32 new_char = 0;
++
++		for (i = 0; i < sz; i++, old_char >>= 8)
++			lo_to_hi[i] = old_char & 0xff;
++		for (i = 0; i < count; i++) {
++			c = *con_buf++;
++#ifdef __BIG_ENDIAN
++			lo_to_hi[sz - i - 1] = c;
++#else
++			lo_to_hi[i] = c;
++#endif
++		}
++		for (i = sz - 1; i >= 0; i--) {
++			new_char <<= 8;
++			new_char |= lo_to_hi[i];
++		}
++		vcs_scr_writew(vc, new_char, org);
++		org += GLYPH_HW;
++	}
+ 	return org;
+ }
+ 
+@@ -584,12 +649,13 @@ vcs_write(struct file *file, const char
+ {
+ 	struct inode *inode = file_inode(file);
+ 	struct vc_data *vc;
+-	u16 *org0, *org;
++	u16 *org0 = NULL, *org;
+ 	unsigned int written;
+ 	int size;
+ 	ssize_t ret;
+ 	loff_t pos;
+ 	bool viewed, attr;
++	int unaligned_before;
+ 
+ 	if (use_unicode(inode))
+ 		return -EOPNOTSUPP;
+@@ -618,12 +684,29 @@ vcs_write(struct file *file, const char
+ 	if (count > size - pos)
+ 		count = size - pos;
+ 	written = 0;
++
++	/* Ensure a region being written, except the last one, ends on a
++	 * character boundary.
++	 */
++	unaligned_before = (-pos) % GLYPH_SZ;
++	if (unaligned_before < 0)
++		unaligned_before += GLYPH_SZ;
++
+ 	while (count) {
+ 		unsigned int this_round = count;
+ 
+ 		if (this_round > CON_BUF_SIZE)
+ 			this_round = CON_BUF_SIZE;
+ 
++		if (unaligned_before) {
++			this_round += unaligned_before;
++			if (this_round > CON_BUF_SIZE)
++				this_round -= GLYPH_SZ;
++			if (this_round > count)
++				this_round = count;
++			unaligned_before = 0;
++		}
++
+ 		/* Temporarily drop the console lock so that we can read
+ 		 * in the write data from userspace safely.
+ 		 */
+@@ -680,8 +763,13 @@ vcs_write(struct file *file, const char
+ 		written += this_round;
+ 		buf += this_round;
+ 		pos += this_round;
++		/* update_region needs ORG0 and ORG on character boundaries. */
++		org0 = (u16 *)((unsigned long)org0 & ~((unsigned long)GLYPH_SZ - 1));
++		org = (u16 *)(((unsigned long)org + GLYPH_SZ - 1) &
++			      ~((unsigned long)GLYPH_SZ - 1));
+ 		if (org)
+-			update_region(vc, (unsigned long)(org0), org - org0);
++			update_region(vc, (unsigned long)(org0),
++				      (org - org0) / GLYPH_HW);
+ 	}
+ 	*ppos += written;
+ 	ret = written;
+--- a/drivers/tty/vt/vt.c
++++ b/drivers/tty/vt/vt.c
+@@ -89,6 +89,8 @@
+ #include <linux/init.h>
+ #include <linux/mutex.h>
+ #include <linux/vt_kern.h>
++#include <linux/vt_buffer.h>
++#include <linux/vt_rgb.h>
+ #include <linux/selection.h>
+ #include <linux/tiocl.h>
+ #include <linux/kbd_kern.h>
+@@ -107,6 +109,8 @@
+ #include <linux/ctype.h>
+ #include <linux/gcd.h>
+ 
++#include "vt_palette.h"
++
+ #define MAX_NR_CON_DRIVER 16
+ 
+ #define CON_DRIVER_FLAG_MODULE 1
+@@ -322,12 +326,15 @@ static inline u16 *screenpos(const struc
+ 	return (u16 *)(origin + offset);
+ }
+ 
+-static void con_putc(struct vc_data *vc, u16 ca, unsigned int y, unsigned int x)
++static void con_putc(struct vc_data *vc, u32 ca, unsigned int y, unsigned int x)
+ {
+ 	if (vc->vc_sw->con_putc)
+ 		vc->vc_sw->con_putc(vc, ca, y, x);
+-	else
+-		vc->vc_sw->con_putcs(vc, &ca, 1, y, x);
++	else {
++		u1632 cell = ca;
++
++		vc->vc_sw->con_putcs(vc, (u16 *)&cell, 1, y, x);
++	}
+ }
+ 
+ /* Called  from the keyboard irq path.. */
+@@ -543,11 +550,11 @@ int vc_uniscr_check(struct vc_data *vc)
+ 	 * unicode content will be available after a complete screen refresh.
+ 	 */
+ 	p = (unsigned short *)vc->vc_origin;
+-	mask = vc->vc_hi_font_mask | 0xff;
++	mask = vc->vc_char_mask;
+ 	for (y = 0; y < vc->vc_rows; y++) {
+ 		u32 *line = uni_lines[y];
+ 		for (x = 0; x < vc->vc_cols; x++) {
+-			u16 glyph = scr_readw(p++) & mask;
++			u32 glyph = scr_readg_plusplus(p++) & vc->vc_char_mask;
+ 			line[x] = inverse_translate(vc, glyph, true);
+ 		}
+ 	}
+@@ -566,7 +573,7 @@ void vc_uniscr_copy_line(const struct vc
+ 			 unsigned int row, unsigned int col, unsigned int nr)
+ {
+ 	u32 **uni_lines = vc->vc_uni_lines;
+-	int offset = row * vc->vc_size_row + col * 2;
++	int offset = row * vc->vc_size_row + col * GLYPH_SZ;
+ 	unsigned long pos;
+ 
+ 	if (WARN_ON_ONCE(!uni_lines))
+@@ -580,7 +587,8 @@ void vc_uniscr_copy_line(const struct vc
+ 		 * scrollback is active.
+ 		 */
+ 		row = (pos - vc->vc_origin) / vc->vc_size_row;
+-		col = ((pos - vc->vc_origin) % vc->vc_size_row) / 2;
++		col = ((pos - vc->vc_origin) % vc->vc_size_row) /
++			GLYPH_SZ;
+ 		memcpy(dest, &uni_lines[row][col], nr * sizeof(u32));
+ 	} else {
+ 		/*
+@@ -593,12 +601,200 @@ void vc_uniscr_copy_line(const struct vc
+ 		int mask = vc->vc_hi_font_mask | 0xff;
+ 		u32 *uni_buf = dest;
+ 		while (nr--) {
+-			u16 glyph = scr_readw(p++) & mask;
++			u32 glyph = scr_readg_plusplus(p++) & mask;
+ 			*uni_buf++ = inverse_translate(vc, glyph, true);
+ 		}
+ 	}
+ }
+ 
++/*
++ * Code to manage direct colors, see linux/vt_rgb.h
++ */
++
++/*
++ * Make sure that direct colors can be stored. Returns false if this console
++ * has to do with 16 colors.
++ */
++static bool vc_rgb_check(struct vc_data *vc)
++{
++	unsigned int count = vc->vc_screenbuf_size / GLYPH_SZ;
++
++	WARN_CONSOLE_UNLOCKED();
++
++	if (!IS_ENABLED(CONFIG_FRAMEBUFFER_CONSOLE_TRUECOLOR) ||
++	    !vc->vc_can_do_rgb)
++		return false;
++
++	if (vc->vc_rgb_cells)
++		return true;
++
++	vc->vc_rgb_cells = kvcalloc(count, sizeof(*vc->vc_rgb_cells),
++				    GFP_KERNEL | __GFP_NOWARN);
++	if (!vc->vc_rgb_cells)
++		return false;
++
++	vc->vc_rgb_count = count;
++	return true;
++}
++
++static void vc_rgb_free_saved(struct vc_data *vc)
++{
++	kvfree(vc->vc_saved_rgb_cells);
++	vc->vc_saved_rgb_cells = NULL;
++}
++
++static void vc_rgb_free(struct vc_data *vc)
++{
++	vc_rgb_free_saved(vc);
++	kvfree(vc->vc_rgb_cells);
++	vc->vc_rgb_cells = NULL;
++	vc->vc_rgb_count = 0;
++}
++
++/*
++ * Swap foreground and background. @attr is the attribute byte that goes with
++ * @rgb: a color that is not set in @rgb comes from there.
++ */
++static void vc_rgb_swap(const struct vc_data *vc, struct vc_rgb *rgb, u8 attr)
++{
++	struct vc_rgb old = *rgb;
++
++	/* The caller swaps the colors in the attribute, that is enough. */
++	if (!old.fg && !old.bg)
++		return;
++
++	rgb->fg = old.bg ?: VC_RGB_INDEX | (attr >> 4);
++	rgb->bg = old.fg ?: VC_RGB_INDEX | (attr & 0x0f);
++}
++
++/* Extract the attribute byte from a cell, as vc_rgb_swap() needs it. */
++static u8 vc_rgb_cell_attr(const struct vc_data *vc, u32 cell)
++{
++	return (cell & vc->vc_attr_mask) >> vc->vc_attr_shift_pos;
++}
++
++/* Must be called before the cells are inverted. */
++static void vc_rgb_invert(struct vc_data *vc, const u16 *p, unsigned int count)
++{
++	struct vc_rgb *cell = vc_rgb_cell(vc, p);
++
++	if (!cell)
++		return;
++
++	count = vc_rgb_clamp(vc, cell, count);
++	while (count--) {
++		vc_rgb_swap(vc, cell++, vc_rgb_cell_attr(vc, scr_readg(p)));
++		p += GLYPH_HW;
++	}
++}
++
++/* Set the colors of the character at the cursor. */
++static void vc_rgb_putc(struct vc_data *vc, bool inverse)
++{
++	struct vc_rgb *cell = vc_rgb_cell(vc, (u16 *)vc->vc_pos);
++
++	if (!cell)
++		return;
++
++	*cell = vc->vc_rgb_attr;
++	if (inverse)
++		vc_rgb_swap(vc, cell, vc_rgb_cell_attr(vc,
++				(u32)vc->vc_attr << vc->vc_attr_shift_pos));
++}
++
++static void vc_rgb_update_attr(struct vc_data *vc)
++{
++	struct vc_rgb rgb = vc->state.rgb, erase = rgb;
++	u8 color = vc->state.color;
++
++	/* fonts with 512 glyphs leave room for 8 background colors */
++	if (vc->vc_hi_font_mask == 0x100)
++		color &= 0x7f;
++
++	/*
++	 * Unlike the 16 colors, a direct color is not replaced to indicate
++	 * italic or underline.
++	 */
++	if (vc->state.intensity == VCI_HALF_BRIGHT && (rgb.fg & VC_RGB_DIRECT))
++		rgb.fg = VC_RGB_DIRECT | ((rgb.fg >> 1) & 0x7f7f7f);
++
++	if (vc->state.reverse ^ vc->vc_decscnm)
++		vc_rgb_swap(vc, &rgb, color);
++	if (vc->vc_decscnm)
++		vc_rgb_swap(vc, &erase, color);
++
++	vc->vc_rgb_attr = rgb;
++	vc->vc_rgb_erase_attr = erase;
++}
++
++/*
++ * Adapt to a new screen size. The first @rows rows of the new screen come from
++ * the old one, starting at row @first_row. @new has room for all cells of the
++ * new screen, or is NULL: then the console goes on with 16 colors.
++ *
++ * Returns the old array, the caller must free it.
++ */
++static struct vc_rgb *vc_rgb_resize(struct vc_data *vc, struct vc_rgb *new,
++				    unsigned int old_cols,
++				    unsigned int first_row, unsigned int rows,
++				    unsigned int new_cols, unsigned int new_rows)
++{
++	unsigned int cols = min(old_cols, new_cols), x, y;
++	struct vc_rgb *old = vc->vc_rgb_cells, *cell = new;
++
++	for (y = 0; new && y < new_rows; y++) {
++		x = 0;
++		if (y < rows) {
++			memcpy(cell, old + (first_row + y) * old_cols,
++			       cols * sizeof(*cell));
++			x = cols;
++			cell += cols;
++		}
++		for (; x < new_cols; x++)
++			*cell++ = vc->vc_rgb_erase_attr;
++	}
++
++	vc->vc_rgb_cells = new;
++	vc->vc_rgb_count = new ? new_cols * new_rows : 0;
++
++	return old;
++}
++
++static void vc_rgb_save_screen(struct vc_data *vc)
++{
++	if (vc->vc_rgb_cells)
++		vc->vc_saved_rgb_cells =
++			kvmemdup(vc->vc_rgb_cells,
++				 array_size(vc->vc_rgb_count,
++					    sizeof(*vc->vc_rgb_cells)),
++				 GFP_KERNEL | __GFP_NOWARN);
++}
++
++/* Restore the upper left @rows x @cols cells. */
++static void vc_rgb_restore_screen(struct vc_data *vc, unsigned int rows,
++				  unsigned int cols)
++{
++	const struct vc_rgb *saved = vc->vc_saved_rgb_cells;
++	unsigned int y;
++
++	if (saved)
++		vc_rgb_check(vc);
++
++	if (vc->vc_rgb_cells) {
++		for (y = 0; y < rows; y++) {
++			struct vc_rgb *line = vc->vc_rgb_cells + y * vc->vc_cols;
++
++			if (saved)
++				memcpy(line, saved + y * vc->vc_saved_cols,
++				       cols * sizeof(*line));
++			else
++				memset(line, 0, cols * sizeof(*line));
++		}
++	}
++
++	vc_rgb_free_saved(vc);
++}
++
+ static void con_scroll(struct vc_data *vc, unsigned int top,
+ 		       unsigned int bottom, enum con_scroll dir,
+ 		       unsigned int nr)
+@@ -620,11 +816,13 @@ static void con_scroll(struct vc_data *v
+ 	dst = (u16 *)(vc->vc_origin + vc->vc_size_row * (top + nr));
+ 
+ 	if (dir == SM_UP) {
+-		clear = src + (rows - nr) * vc->vc_cols;
++		clear = src + (rows - nr) * vc->vc_cols * GLYPH_HW;
+ 		swap(src, dst);
+ 	}
+ 	scr_memmovew(dst, src, (rows - nr) * vc->vc_size_row);
+-	scr_memsetw(clear, vc->vc_video_erase_char, vc->vc_size_row * nr);
++	scr_memset_worl(clear, vc->vc_video_erase_char, vc->vc_size_row * nr);
++	vc_rgb_move(vc, dst, src, (rows - nr) * vc->vc_cols);
++	vc_rgb_erase(vc, clear, vc->vc_cols * nr);
+ }
+ 
+ static void do_update_region(struct vc_data *vc, unsigned long start, int count)
+@@ -632,28 +830,33 @@ static void do_update_region(struct vc_d
+ 	unsigned int xx, yy, offset;
+ 	u16 *p = (u16 *)start;
+ 
+-	offset = (start - vc->vc_origin) / 2;
++	offset = (start - vc->vc_origin) / GLYPH_SZ;
+ 	xx = offset % vc->vc_cols;
+ 	yy = offset / vc->vc_cols;
+ 
+ 	for(;;) {
+-		u16 attrib = scr_readw(p) & 0xff00;
++		u32 attrib = scr_readg(p) & vc->vc_attr_mask;
+ 		int startx = xx;
+ 		u16 *q = p;
+ 		while (xx < vc->vc_cols && count) {
+-			if (attrib != (scr_readw(p) & 0xff00)) {
++			if (attrib != (scr_readg(p) & vc->vc_attr_mask) ||
++			    !vc_rgb_same(vc, q, p)) {
+ 				if (p > q)
+-					vc->vc_sw->con_putcs(vc, q, p-q, yy, startx);
++					vc->vc_sw->con_putcs(vc, q,
++							     (p-q) / GLYPH_HW,
++							     yy, startx);
+ 				startx = xx;
+ 				q = p;
+-				attrib = scr_readw(p) & 0xff00;
++				attrib = scr_readg(p) & vc->vc_attr_mask;
+ 			}
+-			p++;
++			p += GLYPH_HW;
+ 			xx++;
+ 			count--;
+ 		}
+ 		if (p > q)
+-			vc->vc_sw->con_putcs(vc, q, p-q, yy, startx);
++			vc->vc_sw->con_putcs(vc, q,
++					     (p-q) / GLYPH_HW,
++					     yy, startx);
+ 		if (!count)
+ 			break;
+ 		xx = 0;
+@@ -713,63 +916,59 @@ static u8 build_attr(struct vc_data *vc,
+ 		a ^= 0x80;
+ 	if (_intensity == VCI_BOLD)
+ 		a ^= 0x08;
+-	if (vc->vc_hi_font_mask == 0x100)
+-		a <<= 1;
+ 	return a;
+ 	}
+ }
+ 
+ static void update_attr(struct vc_data *vc)
+ {
+-	vc->vc_attr = build_attr(vc, vc->state.color, vc->state.intensity,
++	u8 color = vc->state.color;
++
++	/*
++	 * If there is a direct color, state.color already has the brightness
++	 * that comes closest. Make up for build_attr() inverting it for bold.
++	 */
++	if (vc->state.rgb.fg && vc->state.intensity == VCI_BOLD)
++		color ^= 0x08;
++
++	vc->vc_attr = build_attr(vc, color, vc->state.intensity,
+ 	              vc->state.blink, vc->state.underline,
+ 	              vc->state.reverse ^ vc->vc_decscnm, vc->state.italic);
+ 	vc->vc_video_erase_char = ' ' | (build_attr(vc, vc->state.color,
+ 				VCI_NORMAL, vc->state.blink, false,
+-				vc->vc_decscnm, false) << 8);
++				vc->vc_decscnm, false) << vc->vc_attr_shift_pos);
++	vc_rgb_update_attr(vc);
+ }
+ 
+-/* Note: inverting the screen twice should revert to the original state */
++/* Note: inverting the screen twice should revert to the original state.  */
+ void invert_screen(struct vc_data *vc, int offset, int count, bool viewed)
+ {
+ 	u16 *p;
+ 
+ 	WARN_CONSOLE_UNLOCKED();
+ 
+-	count /= 2;
++	count /= GLYPH_SZ;
+ 	p = screenpos(vc, offset, viewed);
++	vc_rgb_invert(vc, p, count);
+ 	if (vc->vc_sw->con_invert_region) {
+ 		vc->vc_sw->con_invert_region(vc, p, count);
+ 	} else {
+ 		u16 *q = p;
+ 		int cnt = count;
+-		u16 a;
++		u32 a, c;
+ 
+-		if (!vc->vc_can_do_color) {
+-			while (cnt--) {
+-			    a = scr_readw(q);
+-			    a ^= 0x0800;
+-			    scr_writew(a, q);
+-			    q++;
+-			}
+-		} else if (vc->vc_hi_font_mask == 0x100) {
+-			while (cnt--) {
+-				a = scr_readw(q);
+-				a = (a & 0x11ff) |
+-				   ((a & 0xe000) >> 4) |
+-				   ((a & 0x0e00) << 4);
+-				scr_writew(a, q);
+-				q++;
+-			}
+-		} else {
+-			while (cnt--) {
+-				a = scr_readw(q);
+-				a = (a & 0x88ff) |
+-				   ((a & 0x7000) >> 4) |
+-				   ((a & 0x0700) << 4);
+-				scr_writew(a, q);
+-				q++;
+-			}
++		while (cnt--) {
++			c = scr_readg(q);
++			a = c >> vc->vc_attr_shift_pos;
++			if (!vc->vc_can_do_color)
++				a ^= 0x08;
++			else
++				a = (a & 0x88) |
++					((a & 0x70) >> 4) |
++					((a & 0x07) << 4);
++			c = (c & vc->vc_char_mask) |
++				(a << vc->vc_attr_shift_pos);
++			scr_writeg_plusplus(c, q++);
+ 		}
+ 	}
+ 
+@@ -782,14 +981,19 @@ void invert_screen(struct vc_data *vc, i
+ void complement_pos(struct vc_data *vc, int offset)
+ {
+ 	static int old_offset = -1;
+-	static unsigned short old;
++	static unsigned int old;
+ 	static unsigned short oldx, oldy;
++	static struct vc_rgb old_rgb;
++	struct vc_rgb *rgb;
+ 
+ 	WARN_CONSOLE_UNLOCKED();
+ 
+ 	if (old_offset != -1 && old_offset >= 0 &&
+ 	    old_offset < vc->vc_screenbuf_size) {
+-		scr_writew(old, screenpos(vc, old_offset, true));
++		scr_writeg(old, screenpos(vc, old_offset, true));
++		rgb = vc_rgb_cell(vc, screenpos(vc, old_offset, true));
++		if (rgb)
++			*rgb = old_rgb;
+ 		if (con_should_update(vc))
+ 			con_putc(vc, old, oldy, oldx);
+ 		notify_update(vc);
+@@ -799,14 +1003,21 @@ void complement_pos(struct vc_data *vc,
+ 
+ 	if (offset != -1 && offset >= 0 &&
+ 	    offset < vc->vc_screenbuf_size) {
+-		unsigned short new;
++		unsigned int new;
+ 		u16 *p = screenpos(vc, offset, true);
+-		old = scr_readw(p);
++		old = scr_readg(p);
+ 		new = old ^ vc->vc_complement_mask;
+-		scr_writew(new, p);
++		scr_writeg(new, p);
++		rgb = vc_rgb_cell(vc, p);
++		if (rgb) {
++			old_rgb = *rgb;
++			vc_rgb_swap(vc, rgb, vc_rgb_cell_attr(vc, old));
++		} else {
++			old_rgb = (struct vc_rgb){};
++		}
+ 		if (con_should_update(vc)) {
+-			oldx = (offset >> 1) % vc->vc_cols;
+-			oldy = (offset >> 1) / vc->vc_cols;
++			oldx = (offset / GLYPH_SZ) % vc->vc_cols;
++			oldy = (offset / GLYPH_SZ) / vc->vc_cols;
+ 			con_putc(vc, new, oldy, oldx);
+ 		}
+ 		notify_update(vc);
+@@ -818,8 +1029,11 @@ static void insert_char(struct vc_data *
+ 	unsigned short *p = (unsigned short *) vc->vc_pos;
+ 
+ 	vc_uniscr_insert(vc, nr);
+-	scr_memmovew(p + nr, p, (vc->vc_cols - vc->state.x - nr) * 2);
+-	scr_memsetw(p, vc->vc_video_erase_char, nr * 2);
++	scr_memmovew(p + nr * GLYPH_HW,
++		     p, (vc->vc_cols - vc->state.x - nr) * GLYPH_SZ);
++	scr_memset_worl(p, vc->vc_video_erase_char, nr * GLYPH_SZ);
++	vc_rgb_move(vc, p + nr * GLYPH_HW, p, vc->vc_cols - vc->state.x - nr);
++	vc_rgb_erase(vc, p, nr);
+ 	vc->vc_need_wrap = 0;
+ 	if (con_should_update(vc))
+ 		do_update_region(vc, (unsigned long) p,
+@@ -831,9 +1045,12 @@ static void delete_char(struct vc_data *
+ 	unsigned short *p = (unsigned short *) vc->vc_pos;
+ 
+ 	vc_uniscr_delete(vc, nr);
+-	scr_memmovew(p, p + nr, (vc->vc_cols - vc->state.x - nr) * 2);
+-	scr_memsetw(p + vc->vc_cols - vc->state.x - nr, vc->vc_video_erase_char,
+-			nr * 2);
++	scr_memmovew(p, p + nr * GLYPH_HW,
++		     (vc->vc_cols - vc->state.x - nr) * GLYPH_SZ);
++	scr_memset_worl(p + (vc->vc_cols - vc->state.x - nr) * GLYPH_HW,
++		    vc->vc_video_erase_char, nr * GLYPH_SZ);
++	vc_rgb_move(vc, p, p + nr * GLYPH_HW, vc->vc_cols - vc->state.x - nr);
++	vc_rgb_erase(vc, p + (vc->vc_cols - vc->state.x - nr) * GLYPH_HW, nr);
+ 	vc->vc_need_wrap = 0;
+ 	if (con_should_update(vc))
+ 		do_update_region(vc, (unsigned long) p,
+@@ -841,11 +1058,13 @@ static void delete_char(struct vc_data *
+ }
+ 
+ static int softcursor_original = -1;
++static struct vc_rgb softcursor_original_rgb;
+ 
+ static void add_softcursor(struct vc_data *vc)
+ {
+-	int i = scr_readw((u16 *) vc->vc_pos);
++	int i = scr_readg((u16 *) vc->vc_pos);
+ 	u32 type = vc->vc_cursor_type;
++	struct vc_rgb *rgb;
+ 
+ 	if (!(type & CUR_SW))
+ 		return;
+@@ -859,7 +1078,15 @@ static void add_softcursor(struct vc_dat
+ 		i ^= CUR_BG;
+ 	if ((type & CUR_INVERT_FG_BG) && (i & CUR_FG) == ((i & CUR_BG) >> 4))
+ 		i ^= CUR_FG;
+-	scr_writew(i, (u16 *)vc->vc_pos);
++	scr_writeg(i, (u16 *)vc->vc_pos);
++	/* The masks are made for the 16 colors, so show the cursor in these. */
++	rgb = vc_rgb_cell(vc, (u16 *)vc->vc_pos);
++	if (rgb) {
++		softcursor_original_rgb = *rgb;
++		*rgb = (struct vc_rgb){};
++	} else {
++		softcursor_original_rgb = (struct vc_rgb){};
++	}
+ 	if (con_should_update(vc))
+ 		con_putc(vc, i, vc->state.y, vc->state.x);
+ }
+@@ -867,7 +1094,11 @@ static void add_softcursor(struct vc_dat
+ static void hide_softcursor(struct vc_data *vc)
+ {
+ 	if (softcursor_original != -1) {
+-		scr_writew(softcursor_original, (u16 *)vc->vc_pos);
++		struct vc_rgb *rgb = vc_rgb_cell(vc, (u16 *)vc->vc_pos);
++
++		scr_writeg(softcursor_original, (u16 *)vc->vc_pos);
++		if (rgb)
++			*rgb = softcursor_original_rgb;
+ 		if (con_should_update(vc))
+ 			con_putc(vc, softcursor_original, vc->state.y,
+ 				 vc->state.x);
+@@ -909,7 +1140,7 @@ static void set_origin(struct vc_data *v
+ 	vc->vc_visible_origin = vc->vc_origin;
+ 	vc->vc_scr_end = vc->vc_origin + vc->vc_screenbuf_size;
+ 	vc->vc_pos = vc->vc_origin + vc->vc_size_row * vc->state.y +
+-		2 * vc->state.x;
++		GLYPH_SZ * vc->state.x;
+ }
+ 
+ static void save_screen(struct vc_data *vc)
+@@ -946,12 +1177,14 @@ static void flush_scrollback(struct vc_d
+ void clear_buffer_attributes(struct vc_data *vc)
+ {
+ 	unsigned short *p = (unsigned short *)vc->vc_origin;
+-	int count = vc->vc_screenbuf_size / 2;
+-	int mask = vc->vc_hi_font_mask | 0xff;
++	int count = vc->vc_screenbuf_size / GLYPH_SZ;
++	unsigned int mask = vc->vc_char_mask;
+ 
+-	for (; count > 0; count--, p++) {
+-		scr_writew((scr_readw(p)&mask) | (vc->vc_video_erase_char & ~mask), p);
++	for (; count > 0; count--, p += GLYPH_HW) {
++		scr_writeg((scr_readg(p)&mask) |
++			   (vc->vc_video_erase_char & ~mask), p);
+ 	}
++	vc_rgb_forget(vc);
+ }
+ 
+ void redraw_screen(struct vc_data *vc, int is_switch)
+@@ -1005,7 +1238,9 @@ void redraw_screen(struct vc_data *vc, i
+ 		}
+ 
+ 		if (update && vc->vc_mode != KD_GRAPHICS)
+-			do_update_region(vc, vc->vc_origin, vc->vc_screenbuf_size / 2);
++			do_update_region(vc, vc->vc_origin,
++					 vc->vc_screenbuf_size /
++					 GLYPH_SZ);
+ 	}
+ 	set_cursor(vc);
+ 	if (is_switch) {
+@@ -1044,16 +1279,21 @@ static void visual_init(struct vc_data *
+ 	vc->vc_hi_font_mask = 0;
+ 	vc->vc_complement_mask = 0;
+ 	vc->vc_can_do_color = 0;
++	vc->vc_can_do_rgb = 0;
+ 	vc->vc_cur_blink_ms = DEFAULT_CURSOR_BLINK_MS;
++
+ 	vc->vc_sw->con_init(vc, init);
++	if (!vc->vc_can_do_rgb)
++		vc_rgb_free(vc);
++	vc_set_cell_layout(vc);
+ 	if (!vc->vc_complement_mask)
+-		vc->vc_complement_mask = vc->vc_can_do_color ? 0x7700 : 0x0800;
++		vc->vc_complement_mask = (vc->vc_can_do_color ? 0x77 : 0x08)
++			<< vc->vc_attr_shift_pos;
+ 	vc->vc_s_complement_mask = vc->vc_complement_mask;
+-	vc->vc_size_row = vc->vc_cols << 1;
++	vc->vc_size_row = vc->vc_cols * GLYPH_SZ;
+ 	vc->vc_screenbuf_size = vc->vc_rows * vc->vc_size_row;
+ }
+ 
+-
+ static void visual_deinit(struct vc_data *vc)
+ {
+ 	vc->vc_sw->con_deinit(vc);
+@@ -1177,6 +1417,7 @@ static int vc_do_resize(struct tty_struc
+ 	unsigned int new_cols, new_rows, new_row_size, new_screen_size;
+ 	unsigned short *oldscreen, *newscreen;
+ 	u32 **new_uniscr = NULL;
++	struct vc_rgb *new_rgb = NULL, *old_rgb;
+ 
+ 	WARN_CONSOLE_UNLOCKED();
+ 
+@@ -1185,7 +1426,7 @@ static int vc_do_resize(struct tty_struc
+ 
+ 	new_cols = (cols ? cols : vc->vc_cols);
+ 	new_rows = (lines ? lines : vc->vc_rows);
+-	new_row_size = new_cols << 1;
++	new_row_size = new_cols * GLYPH_SZ;
+ 	new_screen_size = new_row_size * new_rows;
+ 
+ 	if (new_cols == vc->vc_cols && new_rows == vc->vc_rows) {
+@@ -1222,6 +1463,11 @@ static int vc_do_resize(struct tty_struc
+ 		}
+ 	}
+ 
++	/* Not worth failing for. */
++	if (vc->vc_rgb_cells)
++		new_rgb = kvmalloc_array(new_screen_size / GLYPH_SZ, sizeof(*new_rgb),
++					 GFP_KERNEL | __GFP_NOWARN);
++
+ 	if (vc_is_sel(vc))
+ 		clear_selection();
+ 
+@@ -1232,16 +1478,13 @@ static int vc_do_resize(struct tty_struc
+ 	if (err) {
+ 		kfree(newscreen);
+ 		vc_uniscr_free(new_uniscr);
++		kvfree(new_rgb);
+ 		return err;
+ 	}
+ 
+-	vc->vc_rows = new_rows;
+-	vc->vc_cols = new_cols;
+-	vc->vc_size_row = new_row_size;
+-	vc->vc_screenbuf_size = new_screen_size;
+-
+-	rlth = min(old_row_size, new_row_size);
+-	rrem = new_row_size - rlth;
++	rlth = min(old_row_size / GLYPH_SZ,
++		   new_row_size / GLYPH_SZ);
++	rrem = (new_row_size / GLYPH_SZ) - rlth;
+ 	old_origin = vc->vc_origin;
+ 	new_origin = (long) newscreen;
+ 	new_scr_end = new_origin + new_screen_size;
+@@ -1266,29 +1509,41 @@ static int vc_do_resize(struct tty_struc
+ 	end = old_origin + old_row_size * min(old_rows, new_rows);
+ 
+ 	vc_uniscr_copy_area(new_uniscr, new_cols, new_rows,
+-			    vc->vc_uni_lines, rlth/2, first_copied_row,
++			    vc->vc_uni_lines, rlth, first_copied_row,
+ 			    min(old_rows, new_rows));
+ 	vc_uniscr_set(vc, new_uniscr);
+ 
++	vc->vc_cols = new_cols;
++	vc->vc_rows = new_rows;
++	vc->vc_size_row = new_row_size;
++	vc->vc_screenbuf_size = new_screen_size;
++
+ 	update_attr(vc);
++	old_rgb = vc_rgb_resize(vc, new_rgb, old_row_size / GLYPH_SZ,
++				first_copied_row, min(old_rows, new_rows), new_cols, new_rows);
+ 
+ 	while (old_origin < end) {
+ 		scr_memcpyw((unsigned short *) new_origin,
+-			    (unsigned short *) old_origin, rlth);
++			    (unsigned short *) old_origin,
++			    rlth * GLYPH_SZ);
+ 		if (rrem)
+-			scr_memsetw((void *)(new_origin + rlth),
+-				    vc->vc_video_erase_char, rrem);
++			scr_memset_worl((void *) (new_origin +
++						  rlth * GLYPH_SZ),
++					vc->vc_video_erase_char,
++					rrem * GLYPH_SZ);
+ 		old_origin += old_row_size;
+ 		new_origin += new_row_size;
+ 	}
+ 	if (new_scr_end > new_origin)
+-		scr_memsetw((void *)new_origin, vc->vc_video_erase_char,
+-			    new_scr_end - new_origin);
++		scr_memset_worl((void *)new_origin,
++				vc->vc_video_erase_char,
++				new_scr_end - new_origin);
+ 	oldscreen = vc->vc_screenbuf;
+ 	vc->vc_screenbuf = newscreen;
+ 	vc->vc_screenbuf_size = new_screen_size;
+ 	set_origin(vc);
+ 	kfree(oldscreen);
++	kvfree(old_rgb);
+ 
+ 	/* do part of a reset_terminal() */
+ 	vc->vc_top = 0;
+@@ -1377,6 +1632,7 @@ struct vc_data *vc_deallocate(unsigned i
+ 		}
+ 		vc_uniscr_free(vc->vc_saved_uni_lines);
+ 		vc->vc_saved_uni_lines = NULL;
++		vc_rgb_free(vc);
+ 	}
+ 	return vc;
+ }
+@@ -1400,24 +1656,21 @@ const unsigned char color_table[] = { 0,
+ 				       8,12,10,14, 9,13,11,15 };
+ EXPORT_SYMBOL(color_table);
+ 
+-/* the default colour table, for VGA+ colour systems */
++/* the default colour table, see vt_palette.h */
+ unsigned char default_red[] = {
+-	0x00, 0xaa, 0x00, 0xaa, 0x00, 0xaa, 0x00, 0xaa,
+-	0x55, 0xff, 0x55, 0xff, 0x55, 0xff, 0x55, 0xff
++	VT_PALETTE_RED
+ };
+ module_param_array(default_red, byte, NULL, S_IRUGO | S_IWUSR);
+ EXPORT_SYMBOL(default_red);
+ 
+ unsigned char default_grn[] = {
+-	0x00, 0x00, 0xaa, 0x55, 0x00, 0x00, 0xaa, 0xaa,
+-	0x55, 0x55, 0xff, 0xff, 0x55, 0x55, 0xff, 0xff
++	VT_PALETTE_GRN
+ };
+ module_param_array(default_grn, byte, NULL, S_IRUGO | S_IWUSR);
+ EXPORT_SYMBOL(default_grn);
+ 
+ unsigned char default_blu[] = {
+-	0x00, 0x00, 0x00, 0x00, 0xaa, 0xaa, 0xaa, 0xaa,
+-	0x55, 0x55, 0x55, 0x55, 0xff, 0xff, 0xff, 0xff
++	VT_PALETTE_BLU
+ };
+ module_param_array(default_blu, byte, NULL, S_IRUGO | S_IWUSR);
+ EXPORT_SYMBOL(default_blu);
+@@ -1454,7 +1707,7 @@ static void gotoxy(struct vc_data *vc, i
+ 	else
+ 		vc->state.y = new_y;
+ 	vc->vc_pos = vc->vc_origin + vc->state.y * vc->vc_size_row +
+-		(vc->state.x << 1);
++		(vc->state.x * GLYPH_SZ);
+ 	vc->vc_need_wrap = 0;
+ }
+ 
+@@ -1507,7 +1760,7 @@ static void ri(struct vc_data *vc)
+ 
+ static inline void cr(struct vc_data *vc)
+ {
+-	vc->vc_pos -= vc->state.x << 1;
++	vc->vc_pos -= vc->state.x * GLYPH_SZ;
+ 	vc->vc_need_wrap = vc->state.x = 0;
+ 	notify_write(vc, '\r');
+ }
+@@ -1515,7 +1768,7 @@ static inline void cr(struct vc_data *vc
+ static inline void bs(struct vc_data *vc)
+ {
+ 	if (vc->state.x) {
+-		vc->vc_pos -= 2;
++		vc->vc_pos -= GLYPH_SZ;
+ 		vc->state.x--;
+ 		vc->vc_need_wrap = 0;
+ 		notify_write(vc, '\b');
+@@ -1545,13 +1798,13 @@ static void csi_J(struct vc_data *vc, en
+ 				     vc->vc_cols - vc->state.x);
+ 		vc_uniscr_clear_lines(vc, vc->state.y + 1,
+ 				      vc->vc_rows - vc->state.y - 1);
+-		count = (vc->vc_scr_end - vc->vc_pos) >> 1;
++		count = (vc->vc_scr_end - vc->vc_pos) / GLYPH_SZ;
+ 		start = (unsigned short *)vc->vc_pos;
+ 		break;
+ 	case CSI_J_START_TO_CURSOR:
+ 		vc_uniscr_clear_line(vc, 0, vc->state.x + 1);
+ 		vc_uniscr_clear_lines(vc, 0, vc->state.y);
+-		count = ((vc->vc_pos - vc->vc_origin) >> 1) + 1;
++		count = ((vc->vc_pos - vc->vc_origin) / GLYPH_SZ) + 1;
+ 		start = (unsigned short *)vc->vc_origin;
+ 		break;
+ 	case CSI_J_FULL:
+@@ -1565,7 +1818,9 @@ static void csi_J(struct vc_data *vc, en
+ 	default:
+ 		return;
+ 	}
+-	scr_memsetw(start, vc->vc_video_erase_char, 2 * count);
++	scr_memset_worl(start, vc->vc_video_erase_char,
++			GLYPH_SZ * count);
++	vc_rgb_erase(vc, start, count);
+ 	if (con_should_update(vc))
+ 		do_update_region(vc, (unsigned long) start, count);
+ 	vc->vc_need_wrap = 0;
+@@ -1600,10 +1855,14 @@ static void csi_K(struct vc_data *vc)
+ 		return;
+ 	}
+ 	vc_uniscr_clear_line(vc, vc->state.x + offset, count);
+-	scr_memsetw(start + offset, vc->vc_video_erase_char, 2 * count);
++	scr_memset_worl(start + offset * (int)GLYPH_HW,
++			vc->vc_video_erase_char, GLYPH_SZ * count);
++	vc_rgb_erase(vc, start + offset * (int)GLYPH_HW, count);
+ 	vc->vc_need_wrap = 0;
+ 	if (con_should_update(vc))
+-		do_update_region(vc, (unsigned long)(start + offset), count);
++		do_update_region(vc, (unsigned long)(start + offset *
++						     (int)GLYPH_HW),
++				 count);
+ }
+ 
+ /* erase the following count positions */
+@@ -1612,7 +1871,9 @@ static void csi_X(struct vc_data *vc)
+ 	unsigned int count = clamp(vc->vc_par[0], 1, vc->vc_cols - vc->state.x);
+ 
+ 	vc_uniscr_clear_line(vc, vc->state.x, count);
+-	scr_memsetw((unsigned short *)vc->vc_pos, vc->vc_video_erase_char, 2 * count);
++	scr_memset_worl((unsigned short *)vc->vc_pos, vc->vc_video_erase_char,
++			GLYPH_SZ * count);
++	vc_rgb_erase(vc, (u16 *)vc->vc_pos, count);
+ 	if (con_should_update(vc))
+ 		vc->vc_sw->con_clear(vc, vc->state.y, vc->state.x, count);
+ 	vc->vc_need_wrap = 0;
+@@ -1626,6 +1887,7 @@ static void default_attr(struct vc_data
+ 	vc->state.reverse = false;
+ 	vc->state.blink = false;
+ 	vc->state.color = vc->vc_def_color;
++	vc->state.rgb = (struct vc_rgb){};
+ }
+ 
+ struct rgb { u8 r; u8 g; u8 b; };
+@@ -1681,14 +1943,87 @@ static void rgb_background(struct vc_dat
+ }
+ 
+ /*
++ * Select one of the 16 palette colors, @idx is in ANSI order. The first 8 are
++ * what SGR 30-37 and 40-47 select. The others don't change the intensity, and
++ * are available as background even if the font has 512 glyphs.
++ *
++ * Returns false if the console can't do that.
++ */
++static bool vc_rgb_set_index(struct vc_data *vc, bool is_fg, unsigned int idx)
++{
++	u8 color = color_table[idx];
++	u32 rgb = 0;
++
++	if (!vc->vc_can_do_rgb)
++		return false;
++
++	if (idx >= 8) {
++		if (!vc_rgb_check(vc))
++			return false;
++		rgb = VC_RGB_INDEX | color;
++	}
++
++	if (is_fg) {
++		vc->state.rgb.fg = rgb;
++		vc->state.color = (vc->state.color & 0xf0) | color;
++	} else {
++		vc->state.rgb.bg = rgb;
++		vc->state.color = (vc->state.color & 0x0f) |
++				  ((color & 0x07) << 4);
++	}
++
++	return true;
++}
++
++/* Returns false if the console can't do that. */
++static bool vc_rgb_set_direct(struct vc_data *vc, bool is_fg,
++			      const struct rgb *c)
++{
++	u32 rgb = VC_RGB_DIRECT | c->r << 16 | c->g << 8 | c->b;
++
++	if (!vc_rgb_check(vc))
++		return false;
++
++	/* Keep the closest of the 16 colors, too. */
++	if (is_fg) {
++		enum vc_intensity intensity = vc->state.intensity;
++
++		vc->state.rgb.fg = rgb;
++		rgb_foreground(vc, c);
++		if (vc->state.intensity == VCI_BOLD)
++			vc->state.color |= 0x08;
++		vc->state.intensity = intensity;
++	} else {
++		vc->state.rgb.bg = rgb;
++		rgb_background(vc, c);
++	}
++
++	return true;
++}
++
++/* Colors 16 to 255 as in xterm. */
++static void vc_rgb_from_256(unsigned int i, struct rgb *c)
++{
++	static const u8 level[] = { 0x00, 0x5f, 0x87, 0xaf, 0xd7, 0xff };
++
++	if (i < 232) {
++		i -= 16;
++		c->r = level[i / 36];
++		c->g = level[i / 6 % 6];
++		c->b = level[i % 6];
++	} else {
++		c->r = c->g = c->b = (i - 232) * 10 + 8;
++	}
++}
++
++/*
+  * ITU T.416 Higher colour modes. They break the usual properties of SGR codes
+  * and thus need to be detected and ignored by hand.
+  *
+  * Subcommands 3 (CMY) and 4 (CMYK) are so insane there's no point in
+  * supporting them.
+  */
+-static int vc_t416_color(struct vc_data *vc, int i,
+-		void(*set_color)(struct vc_data *vc, const struct rgb *c))
++static int vc_t416_color(struct vc_data *vc, int i, bool is_fg)
+ {
+ 	struct rgb c;
+ 
+@@ -1698,18 +2033,34 @@ static int vc_t416_color(struct vc_data
+ 
+ 	if (vc->vc_par[i] == 5 && i + 1 <= vc->vc_npar) {
+ 		/* 256 colours */
+-		i++;
+-		rgb_from_256(vc->vc_par[i], &c);
++		unsigned int idx = vc->vc_par[++i];
++
++		if (idx < 16 && vc_rgb_set_index(vc, is_fg, idx))
++			return i;
++		if (idx >= 16 && idx < 256) {
++			vc_rgb_from_256(idx, &c);
++			if (vc_rgb_set_direct(vc, is_fg, &c))
++				return i;
++		}
++		rgb_from_256(idx, &c);
+ 	} else if (vc->vc_par[i] == 2 && i + 3 <= vc->vc_npar) {
+ 		/* 24 bit */
+ 		c.r = vc->vc_par[i + 1];
+ 		c.g = vc->vc_par[i + 2];
+ 		c.b = vc->vc_par[i + 3];
+ 		i += 3;
++		if (vc_rgb_set_direct(vc, is_fg, &c))
++			return i;
+ 	} else
+ 		return i;
+ 
+-	set_color(vc, &c);
++	if (is_fg) {
++		vc->state.rgb.fg = 0;
++		rgb_foreground(vc, &c);
++	} else {
++		vc->state.rgb.bg = 0;
++		rgb_background(vc, &c);
++	}
+ 
+ 	return i;
+ }
+@@ -1821,20 +2172,25 @@ static void csi_m(struct vc_data *vc)
+ 			vc->state.reverse = false;
+ 			break;
+ 		case CSI_m_FG_COLOR:
+-			i = vc_t416_color(vc, i, rgb_foreground);
++			i = vc_t416_color(vc, i, true);
+ 			break;
+ 		case CSI_m_BG_COLOR:
+-			i = vc_t416_color(vc, i, rgb_background);
++			i = vc_t416_color(vc, i, false);
+ 			break;
+ 		case CSI_m_DEFAULT_FG_COLOR:
+ 			vc->state.color = (vc->vc_def_color & 0x0f) |
+ 				(vc->state.color & 0xf0);
++			vc->state.rgb.fg = 0;
+ 			break;
+ 		case CSI_m_DEFAULT_BG_COLOR:
+ 			vc->state.color = (vc->vc_def_color & 0xf0) |
+ 				(vc->state.color & 0x0f);
++			vc->state.rgb.bg = 0;
+ 			break;
+ 		case CSI_m_BRIGHT_FG_COLOR_BEG ... CSI_m_BRIGHT_FG_COLOR_END:
++			if (vc_rgb_set_index(vc, true, vc->vc_par[i] -
++					     CSI_m_BRIGHT_FG_COLOR_BEG + 8))
++				break;
+ 			vc->state.intensity = VCI_BOLD;
+ 			vc->vc_par[i] -= CSI_m_BRIGHT_FG_COLOR_OFF;
+ 			fallthrough;
+@@ -1842,14 +2198,19 @@ static void csi_m(struct vc_data *vc)
+ 			vc->vc_par[i] -= CSI_m_FG_COLOR_BEG;
+ 			vc->state.color = color_table[vc->vc_par[i]] |
+ 				(vc->state.color & 0xf0);
++			vc->state.rgb.fg = 0;
+ 			break;
+ 		case CSI_m_BRIGHT_BG_COLOR_BEG ... CSI_m_BRIGHT_BG_COLOR_END:
++			if (vc_rgb_set_index(vc, false, vc->vc_par[i] -
++					     CSI_m_BRIGHT_BG_COLOR_BEG + 8))
++				break;
+ 			vc->vc_par[i] -= CSI_m_BRIGHT_BG_COLOR_OFF;
+ 			fallthrough;
+ 		case CSI_m_BG_COLOR_BEG ... CSI_m_BG_COLOR_END:
+ 			vc->vc_par[i] -= CSI_m_BG_COLOR_BEG;
+ 			vc->state.color = (color_table[vc->vc_par[i]] << 4) |
+ 				(vc->state.color & 0x0f);
++			vc->state.rgb.bg = 0;
+ 			break;
+ 		}
+ 	update_attr(vc);
+@@ -1916,7 +2277,7 @@ static int get_bracketed_paste(struct tt
+ /* console_lock is held */
+ static void enter_alt_screen(struct vc_data *vc)
+ {
+-	unsigned int size = vc->vc_rows * vc->vc_cols * 2;
++	unsigned int size = vc->vc_rows * vc->vc_cols * GLYPH_SZ;
+ 
+ 	if (vc->vc_saved_screen != NULL)
+ 		return; /* Already inside an alt-screen */
+@@ -1925,6 +2286,7 @@ static void enter_alt_screen(struct vc_d
+ 		return;
+ 	vc->vc_saved_uni_lines = vc->vc_uni_lines;
+ 	vc->vc_uni_lines = NULL;
++	vc_rgb_save_screen(vc);
+ 	vc->vc_saved_rows = vc->vc_rows;
+ 	vc->vc_saved_cols = vc->vc_cols;
+ 	save_cur(vc);
+@@ -1942,9 +2304,11 @@ static void leave_alt_screen(struct vc_d
+ 	if (vc->vc_saved_screen == NULL)
+ 		return; /* Not inside an alt-screen */
+ 	for (unsigned int r = 0; r < rows; r++) {
+-		src = vc->vc_saved_screen + r * vc->vc_saved_cols;
+-		dest = ((u16 *)vc->vc_origin) + r * vc->vc_cols;
+-		memcpy(dest, src, 2 * cols);
++		src = vc->vc_saved_screen +
++			GLYPH_HW * r * vc->vc_saved_cols;
++		dest = ((u16 *)vc->vc_origin) +
++			GLYPH_HW * r * vc->vc_cols;
++		memcpy(dest, src, GLYPH_SZ * cols);
+ 	}
+ 	/*
+ 	 * If the console was resized while in the alternate screen,
+@@ -1966,10 +2330,12 @@ static void leave_alt_screen(struct vc_d
+ 	}
+ 	vc_uniscr_set(vc, vc->vc_saved_uni_lines);
+ 	vc->vc_saved_uni_lines = NULL;
++	vc_rgb_restore_screen(vc, rows, cols);
+ 	restore_cur(vc);
+ 	/* Update the entire screen */
+ 	if (con_should_update(vc))
+-		do_update_region(vc, vc->vc_origin, vc->vc_screenbuf_size / 2);
++		do_update_region(vc, vc->vc_origin,
++				 vc->vc_screenbuf_size / GLYPH_SZ);
+ 	kfree(vc->vc_saved_screen);
+ 	vc->vc_saved_screen = NULL;
+ }
+@@ -2118,8 +2484,6 @@ static void csi_RSB(struct vc_data *vc)
+ 		break;
+ 	case CSI_RSB_MAKE_CUR_COLOR_DEFAULT:
+ 		vc->vc_def_color = vc->vc_attr;
+-		if (vc->vc_hi_font_mask == 0x100)
+-			vc->vc_def_color >>= 1;
+ 		default_attr(vc);
+ 		update_attr(vc);
+ 		break;
+@@ -2292,6 +2656,7 @@ static void reset_terminal(struct vc_dat
+ 		vc->vc_saved_screen = NULL;
+ 		vc_uniscr_free(vc->vc_saved_uni_lines);
+ 		vc->vc_saved_uni_lines = NULL;
++		vc_rgb_free_saved(vc);
+ 		vc->vc_saved_rows = 0;
+ 		vc->vc_saved_cols = 0;
+ 	}
+@@ -2389,7 +2754,7 @@ static bool handle_ascii(struct tty_stru
+ 		bs(vc);
+ 		return true;
+ 	case ASCII_HTAB:
+-		vc->vc_pos -= (vc->state.x << 1);
++		vc->vc_pos -= (vc->state.x * GLYPH_SZ);
+ 
+ 		vc->state.x = find_next_bit(vc->vc_tab_stop,
+ 				min(vc->vc_cols - 1, VC_TABSTOPS_COUNT),
+@@ -2397,7 +2762,7 @@ static bool handle_ascii(struct tty_stru
+ 		if (vc->state.x >= VC_TABSTOPS_COUNT)
+ 			vc->state.x = vc->vc_cols - 1;
+ 
+-		vc->vc_pos += (vc->state.x << 1);
++		vc->vc_pos += (vc->state.x * GLYPH_SZ);
+ 		notify_write(vc, '\t');
+ 		return true;
+ 	case ASCII_LINEFEED:
+@@ -2533,7 +2898,11 @@ static void csi_DEC(struct tty_struct *t
+ 	case 'm':
+ 		clear_selection();
+ 		if (vc->vc_par[0])
+-			vc->vc_complement_mask = vc->vc_par[0] << 8 | vc->vc_par[1];
++			vc->vc_complement_mask =
++				IS_ENABLED(CONFIG_FB_GLYPH_21BIT) ?
++				vc->vc_par[0] << vc->vc_attr_shift_pos |
++				vc->vc_par[1] :
++				vc->vc_par[0] << 8 | vc->vc_par[1];
+ 		else
+ 			vc->vc_complement_mask = vc->vc_s_complement_mask;
+ 		break;
+@@ -2860,12 +3229,12 @@ static void do_con_trol(struct tty_struc
+ 		if (c == '8') {
+ 			/* DEC screen alignment test. kludge :-) */
+ 			vc->vc_video_erase_char =
+-				(vc->vc_video_erase_char & 0xff00) | 'E';
++				(vc->vc_video_erase_char & vc->vc_attr_mask) | 'E';
+ 			csi_J(vc, CSI_J_VISIBLE);
+ 			vc->vc_video_erase_char =
+-				(vc->vc_video_erase_char & 0xff00) | ' ';
++				(vc->vc_video_erase_char & vc->vc_attr_mask) | ' ';
+ 			if (con_should_update(vc))
+-				do_update_region(vc, vc->vc_origin, vc->vc_screenbuf_size / 2);
++				do_update_region(vc, vc->vc_origin, vc->vc_screenbuf_size / GLYPH_SZ);
+ 		}
+ 		return;
+ 	case ESsetG0:	/* ESC ( */
+@@ -2900,8 +3269,9 @@ static void con_flush(struct vc_data *vc
+ 		return;
+ 
+ 	vc->vc_sw->con_putcs(vc, (u16 *)draw->from,
+-			(u16 *)draw->to - (u16 *)draw->from, vc->state.y,
+-			draw->x);
++			     (int)((u16 *)draw->to - (u16 *)draw->from) /
++			     GLYPH_HW,
++			     vc->state.y, draw->x);
+ 	draw->x = -1;
+ }
+ 
+@@ -3026,11 +3396,6 @@ static inline unsigned char vc_invert_at
+ 	if (!vc->vc_can_do_color)
+ 		return vc->vc_attr ^ 0x08;
+ 
+-	if (vc->vc_hi_font_mask == 0x100)
+-		return   (vc->vc_attr & 0x11) |
+-			((vc->vc_attr & 0xe0) >> 4) |
+-			((vc->vc_attr & 0x0e) << 4);
+-
+ 	return   (vc->vc_attr & 0x88) |
+ 		((vc->vc_attr & 0x70) >> 4) |
+ 		((vc->vc_attr & 0x07) << 4);
+@@ -3086,7 +3451,7 @@ static bool vc_is_control(struct vc_data
+ static void vc_con_rewind(struct vc_data *vc)
+ {
+ 	if (vc->state.x && !vc->vc_need_wrap) {
+-		vc->vc_pos -= 2;
++		vc->vc_pos -= GLYPH_SZ;
+ 		vc->state.x--;
+ 	}
+ 	vc->vc_need_wrap = 0;
+@@ -3157,8 +3522,8 @@ static int vc_process_ucs(struct vc_data
+ 
+ static int vc_get_glyph(struct vc_data *vc, int tc)
+ {
++	u32 charmask = vc->vc_hi_font_mask ? 0x1ff : vc->vc_char_mask;
+ 	int glyph = conv_uni_to_pc(vc, tc);
+-	u16 charmask = vc->vc_hi_font_mask ? 0x1ff : 0xff;
+ 
+ 	if (!(glyph & ~charmask))
+ 		return glyph;
+@@ -3167,7 +3532,8 @@ static int vc_get_glyph(struct vc_data *
+ 		return -1; /* nothing to display */
+ 
+ 	/* Glyph not found */
+-	if ((!vc->vc_utf || vc->vc_disp_ctrl || tc < 128) && !(tc & ~charmask)) {
++	if ((!vc->vc_utf || vc->vc_disp_ctrl || tc < 128) && !(tc & ~charmask) &&
++	    (!IS_ENABLED(CONFIG_FB_GLYPH_21BIT) || tc < vc->vc_font.charcount)) {
+ 		/*
+ 		 * In legacy mode use the glyph we get by a 1:1 mapping.
+ 		 * This would make absolutely no sense with Unicode in mind, but do this for
+@@ -3199,7 +3565,7 @@ static int vc_con_write_normal(struct vc
+ {
+ 	int next_c;
+ 	unsigned char vc_attr = vc->vc_attr;
+-	u16 himask = vc->vc_hi_font_mask;
++	u32 himask = vc->vc_hi_font_mask;
+ 	u8 width = 1;
+ 	bool inverse = false;
+ 
+@@ -3236,11 +3602,11 @@ static int vc_con_write_normal(struct vc
+ 		vc_uniscr_putc(vc, next_c);
+ 
+ 		if (himask)
+-			tc = ((tc & 0x100) ? himask : 0) |
+-			      (tc &  0xff);
+-		tc |= (vc_attr << 8) & ~himask;
++			tc = ((tc & 0x100) ? himask : 0) | (tc & 0xff);
++		tc |= (vc_attr << vc->vc_attr_shift_pos) & ~himask;
+ 
+-		scr_writew(tc, (u16 *)vc->vc_pos);
++		scr_writeg(tc, (u16 *)vc->vc_pos);
++		vc_rgb_putc(vc, inverse);
+ 
+ 		if (con_should_update(vc) && draw->x < 0) {
+ 			draw->x = vc->state.x;
+@@ -3248,10 +3614,10 @@ static int vc_con_write_normal(struct vc
+ 		}
+ 		if (vc->state.x == vc->vc_cols - 1) {
+ 			vc->vc_need_wrap = vc->vc_decawm;
+-			draw->to = vc->vc_pos + 2;
++			draw->to = vc->vc_pos + GLYPH_SZ;
+ 		} else {
+ 			vc->state.x++;
+-			draw->to = (vc->vc_pos += 2);
++			draw->to = (vc->vc_pos += GLYPH_SZ);
+ 		}
+ 
+ 		if (!--width)
+@@ -3507,13 +3873,15 @@ static void vt_console_print(struct cons
+ 				continue;
+ 		}
+ 		vc_uniscr_putc(vc, c);
+-		scr_writew((vc->vc_attr << 8) + c, (unsigned short *)vc->vc_pos);
++		scr_writeg((vc->vc_attr << vc->vc_attr_shift_pos) + c,
++			   (unsigned short *)vc->vc_pos);
++		vc_rgb_putc(vc, false);
+ 		notify_write(vc, c);
+ 		cnt++;
+ 		if (vc->state.x == vc->vc_cols - 1) {
+ 			vc->vc_need_wrap = 1;
+ 		} else {
+-			vc->vc_pos += 2;
++			vc->vc_pos += GLYPH_SZ;
+ 			vc->state.x++;
+ 		}
+ 	}
+@@ -4910,24 +5278,25 @@ void reset_palette(struct vc_data *vc)
+ #define max_font_width	64
+ #define max_font_height	128
+ #define max_font_glyphs	512
++#define max_font_glyphs21 0x110000
++#ifdef CONFIG_FB_GLYPH_21BIT
++#define max_font_size	(16 << 20)	/* 262144 glyphs of 16x32 */
++#else
+ #define max_font_size	(max_font_glyphs*max_font_width*max_font_height)
++#endif
+ 
+ static int con_font_get(struct vc_data *vc, struct console_font_op *op)
+ {
+ 	struct console_font font;
+ 	int c;
+-	unsigned int vpitch = op->op == KD_FONT_OP_GET_TALL ? op->height : 32;
++	unsigned int vpitch =
++		op->op == KD_FONT_OP_GET_TALL ? op->height : 32;
+ 
+ 	if (vpitch > max_font_height)
+ 		return -EINVAL;
+ 
+ 	void *font_data __free(kvfree) = NULL;
+-	if (op->data) {
+-		font.data = font_data = kvzalloc(max_font_size, GFP_KERNEL);
+-		if (!font.data)
+-			return -ENOMEM;
+-	} else
+-		font.data = NULL;
++	font.data = NULL;
+ 
+ 	scoped_guard(console_lock) {
+ 		if (vc->vc_mode != KD_TEXT)
+@@ -4935,12 +5304,21 @@ static int con_font_get(struct vc_data *
+ 		if (!vc->vc_sw->con_font_get)
+ 			return -ENOSYS;
+ 
++		/* First only the size. It can't change until we have the data. */
+ 		int ret = vc->vc_sw->con_font_get(vc, &font, vpitch);
+ 		if (ret)
+ 			return ret;
+-	}
+ 
+-	c = DIV_ROUND_UP(font.width, 8) * vpitch * font.charcount;
++		c = DIV_ROUND_UP(font.width, 8) * vpitch * font.charcount;
++		if (op->data) {
++			font.data = font_data = kvzalloc(c, GFP_KERNEL);
++			if (!font.data)
++				return -ENOMEM;
++			ret = vc->vc_sw->con_font_get(vc, &font, vpitch);
++			if (ret)
++				return ret;
++		}
++	}
+ 
+ 	if (op->data && font.charcount > op->charcount)
+ 		return -ENOSPC;
+@@ -4965,8 +5343,13 @@ static int con_font_set(struct vc_data *
+ 
+ 	if (!op->data)
+ 		return -EINVAL;
++#ifndef CONFIG_FB_GLYPH_21BIT
+ 	if (op->charcount > max_font_glyphs)
+ 		return -EINVAL;
++#else
++	if (op->charcount > max_font_glyphs21)
++		return -EINVAL;
++#endif
+ 	if (op->width <= 0 || op->width > max_font_width || !op->height ||
+ 	    op->height > max_font_height)
+ 		return -EINVAL;
+@@ -4975,8 +5358,7 @@ static int con_font_set(struct vc_data *
+ 	size = DIV_ROUND_UP(op->width, 8) * vpitch * op->charcount;
+ 	if (size > max_font_size)
+ 		return -ENOSPC;
+-
+-	void *font_data __free(kfree) = font.data = memdup_user(op->data, size);
++	void *font_data __free(kvfree) = font.data = vmemdup_user(op->data, size);
+ 	if (IS_ERR(font.data))
+ 		return PTR_ERR(font.data);
+ 
+@@ -5053,13 +5435,13 @@ int con_font_op(struct vc_data *vc, stru
+  */
+ 
+ /* used by selection */
+-u16 screen_glyph(const struct vc_data *vc, int offset)
++u32 screen_glyph(const struct vc_data *vc, int offset)
+ {
+-	u16 w = scr_readw(screenpos(vc, offset, true));
+-	u16 c = w & 0xff;
++	u32 w = scr_readg(screenpos(vc, offset, true));
++	u32 c = w & vc->vc_char_mask;
+ 
+-	if (w & vc->vc_hi_font_mask)
+-		c |= 0x100;
++	if (vc->vc_hi_font_mask)
++		c = (c & 0xff) | ((c & vc->vc_hi_font_mask) ? 0x100 : 0);
+ 	return c;
+ }
+ EXPORT_SYMBOL_GPL(screen_glyph);
+@@ -5071,14 +5453,15 @@ u32 screen_glyph_unicode(const struct vc
+ 	if (uni_lines)
+ 		return uni_lines[n / vc->vc_cols][n % vc->vc_cols];
+ 
+-	return inverse_translate(vc, screen_glyph(vc, n * 2), true);
++	return inverse_translate(vc, screen_glyph(vc, n * GLYPH_SZ),
++				 true);
+ }
+ EXPORT_SYMBOL_GPL(screen_glyph_unicode);
+ 
+-/* used by vcs - note the word offset */
++/* used by vcs - note the (screen)char sized offset */
+ unsigned short *screen_pos(const struct vc_data *vc, int w_offset, bool viewed)
+ {
+-	return screenpos(vc, 2 * w_offset, viewed);
++	return screenpos(vc, GLYPH_SZ * w_offset, viewed);
+ }
+ EXPORT_SYMBOL_GPL(screen_pos);
+ 
+@@ -5096,16 +5479,31 @@ void putconsxy(struct vc_data *vc, unsig
+ 	set_cursor(vc);
+ }
+ 
+-u16 vcs_scr_readw(const struct vc_data *vc, const u16 *org)
++u32 vcs_scr_readw(const struct vc_data *vc, const u16 *org)
+ {
+ 	if ((unsigned long)org == vc->vc_pos && softcursor_original != -1)
+ 		return softcursor_original;
+-	return scr_readw(org);
++	return scr_readg(org);
+ }
+ 
+-void vcs_scr_writew(struct vc_data *vc, u16 val, u16 *org)
++void vcs_scr_writew(struct vc_data *vc, u32 val, u16 *org)
+ {
+-	scr_writew(val, org);
++	struct vc_rgb *rgb = vc_rgb_cell(vc, org);
++
++	/* drops the unused bits 21 to 23 */
++	val &= vc->vc_char_mask | vc->vc_attr_mask;
++	if (rgb) {
++		/*
++		 * Somebody who writes an attribute wants to see it. Keep the
++		 * direct colors if only the character changes.
++		 */
++		if ((vcs_scr_readw(vc, org) ^ val) & vc->vc_attr_mask)
++			*rgb = (struct vc_rgb){};
++		else if ((unsigned long)org == vc->vc_pos &&
++			 softcursor_original != -1)
++			*rgb = softcursor_original_rgb;
++	}
++	scr_writeg(val, org);
+ 	if ((unsigned long)org == vc->vc_pos) {
+ 		softcursor_original = -1;
+ 		add_softcursor(vc);
+--- a/drivers/tty/vt/vt_ioctl.c
++++ b/drivers/tty/vt/vt_ioctl.c
+@@ -24,7 +24,6 @@
+ #include <linux/major.h>
+ #include <linux/fs.h>
+ #include <linux/console.h>
+-#include <linux/consolemap.h>
+ #include <linux/signal.h>
+ #include <linux/suspend.h>
+ #include <linux/timex.h>
+@@ -36,6 +35,7 @@
+ 
+ #include <linux/kbd_kern.h>
+ #include <linux/vt_kern.h>
++#include <linux/consolemap.h>
+ #include <linux/kbd_diacr.h>
+ #include <linux/selection.h>
+ 
+@@ -486,10 +486,162 @@ static int vt_k_ioctl(struct tty_struct
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_FB_GLYPH_21BIT
++static int vt__user_unipair_8_to_21(unsigned int ct,
++				    struct unipair __user *entries,
++				    struct unipair21 **tmp21_entries)
++{
++	struct unipair *tmp_entries;
++	int i, ret = 0;
++
++	tmp_entries = kvmalloc_array(ct, sizeof(struct unipair), GFP_KERNEL);
++	if (!tmp_entries)
++		return -ENOMEM;
++	if (copy_from_user(tmp_entries, entries, ct * sizeof(struct unipair))) {
++		ret = -EFAULT;
++		goto free_tmp;
++	}
++	*tmp21_entries = kvmalloc_array(ct, sizeof(struct unipair21), GFP_KERNEL);
++	if (!*tmp21_entries) {
++		ret = -ENOMEM;
++		goto free_tmp;
++	}
++	for (i = 0; i < ct; i++) {
++		(*tmp21_entries)[i].unicode = tmp_entries[i].unicode;
++		(*tmp21_entries)[i].fontpos = tmp_entries[i].fontpos;
++	}
++free_tmp: kvfree(tmp_entries);
++	return ret;
++}
++
++static int vt_unipair_21_to__user_8(unsigned int ct,
++				    struct unipair21 *entries21,
++				    struct unipair __user *entries)
++{
++	struct unipair *tmp_entries;
++	int i, ret = 0;
++
++	tmp_entries = kvmalloc_array(ct, sizeof(struct unipair), GFP_KERNEL);
++	if (!tmp_entries)
++		return -ENOMEM;
++	for (i = 0; i < ct; i++) {
++		if ((entries21[i].unicode > 0xffff) ||
++		    (entries21[i].fontpos > 0xffff)) {
++			ret = -EINVAL;
++			goto free_tmp;
++		}
++		tmp_entries[i].unicode = entries21[i].unicode;
++		tmp_entries[i].fontpos = entries21[i].fontpos;
++	}
++	if (copy_to_user(entries, tmp_entries, ct * sizeof(struct unipair)))
++		ret = -EFAULT;
++free_tmp: kvfree(tmp_entries);
++	return ret;
++}
++
+ static inline int do_unimap_ioctl(int cmd, struct unimapdesc __user *user_ud,
+ 		bool perm, struct vc_data *vc)
+ {
+ 	struct unimapdesc tmp;
++	struct unipair21 *tmp21_entries = NULL;
++	int ret = 0, ret1 = 0;
++	unsigned int ct = 0;
++
++	if (copy_from_user(&tmp, user_ud, sizeof(tmp)))
++		return -EFAULT;
++	switch (cmd) {
++	case PIO_UNIMAP:
++		if (!perm)
++			return -EPERM;
++		ret = vt__user_unipair_8_to_21(tmp.entry_ct, tmp.entries,
++					       &tmp21_entries);
++		if (ret)
++			return ret;
++		ret = con_set_unimap(vc, tmp.entry_ct, tmp21_entries);
++		kvfree(tmp21_entries);
++		return ret;
++
++	case GIO_UNIMAP:
++		if (!perm && fg_console != vc->vc_num)
++			return -EPERM;
++		tmp21_entries = kvmalloc_array(tmp.entry_ct,
++					      sizeof(struct unipair21),
++					      GFP_KERNEL);
++		if (!tmp21_entries)
++			return -ENOMEM;
++		ret = con_get_unimap(vc, tmp.entry_ct, &ct, tmp21_entries);
++		/* As much as there is room for, also if there is more. */
++		ret1 = vt_unipair_21_to__user_8(min(ct, (unsigned int)tmp.entry_ct),
++						tmp21_entries, tmp.entries);
++		if (!ret1)
++			ret1 = put_user(min(ct, (unsigned int)USHRT_MAX), &user_ud->entry_ct);
++		kvfree(tmp21_entries);
++		return ret ? ret : ret1;
++	}
++	return 0;
++}
++
++#define MAX_UNIMAP21 (2 << 20)	/* entries, more than there are characters */
++
++static inline int do_unimap_ioctl21(int cmd, unsigned int entry_ct,
++		struct unipair21 __user *entries, unsigned int __user *user_ct,
++		bool perm, struct vc_data *vc)
++{
++	struct unipair21 *k_entries;
++	unsigned int room;
++	int ret = 0, ret1 = 0;
++
++	switch (cmd) {
++	case PIO_UNIMAP21:
++		if (!perm)
++			return -EPERM;
++		if (entry_ct > MAX_UNIMAP21)
++			return -EINVAL;
++		k_entries = kvmalloc_array(entry_ct,
++					  sizeof(struct unipair21),
++					  GFP_KERNEL);
++		if (!k_entries)
++			return -ENOMEM;
++		if (copy_from_user(k_entries, entries,
++				   entry_ct * sizeof(struct unipair21))) {
++			ret = -EFAULT;
++			goto free_k_entries;
++		}
++		ret = con_set_unimap(vc, entry_ct, k_entries);
++free_k_entries: kvfree(k_entries);
++		return ret;
++	case GIO_UNIMAP21:
++		if (!perm && fg_console != vc->vc_num)
++			return -EPERM;
++		entry_ct = min(entry_ct, (unsigned int)MAX_UNIMAP21);
++		k_entries = kvmalloc_array(entry_ct,
++					  sizeof(struct unipair21),
++					  GFP_KERNEL);
++		if (!k_entries)
++			return -ENOMEM;
++		room = entry_ct;
++		ret = con_get_unimap(vc, room, &entry_ct, k_entries);
++		if (ret && ret != -ENOMEM)
++			goto free_k_entries1;
++		/* As much as there is room for, also if there is more. */
++		if (copy_to_user(entries, k_entries,
++				 min_t(unsigned int, room, entry_ct) * sizeof(struct unipair21)))
++			ret = -EFAULT;
++free_k_entries1: ret1 = put_user(entry_ct, user_ct);
++		kvfree(k_entries);
++		return ret ? ret : ret1;
++	}
++	return 0;
++}
++
++#else
++static inline int do_unimap_ioctl(int cmd, struct unimapdesc __user *user_ud,
++		bool perm, struct vc_data *vc)
++{
++	struct unimapdesc tmp;
++	struct unipair *k_entries;
++	unsigned int room;
++	int ret = 0, ret1 = 0;
+ 
+ 	if (copy_from_user(&tmp, user_ud, sizeof tmp))
+ 		return -EFAULT;
+@@ -497,15 +649,42 @@ static inline int do_unimap_ioctl(int cm
+ 	case PIO_UNIMAP:
+ 		if (!perm)
+ 			return -EPERM;
+-		return con_set_unimap(vc, tmp.entry_ct, tmp.entries);
++		k_entries = kvmalloc_array(tmp.entry_ct,
++					  sizeof(struct unipair),
++					  GFP_KERNEL);
++		if (!k_entries)
++			return -ENOMEM;
++		if (copy_from_user(k_entries, tmp.entries,
++				   tmp.entry_ct * sizeof(struct unipair))) {
++			ret = -EFAULT;
++			goto free_k_entries;
++		}
++		ret = con_set_unimap(vc, tmp.entry_ct, k_entries);
++free_k_entries: kvfree(k_entries);
++		return ret;
+ 	case GIO_UNIMAP:
+ 		if (!perm && fg_console != vc->vc_num)
+ 			return -EPERM;
+-		return con_get_unimap(vc, tmp.entry_ct, &(user_ud->entry_ct),
+-				tmp.entries);
++		k_entries = kvmalloc_array(tmp.entry_ct,
++					  sizeof(struct unipair),
++					  GFP_KERNEL);
++		if (!k_entries)
++			return -ENOMEM;
++		room = tmp.entry_ct;
++		ret = con_get_unimap(vc, room, &tmp.entry_ct, k_entries);
++		if (ret && ret != -ENOMEM)
++			goto free_k_entries1;
++		/* As much as there is room for, also if there is more. */
++		if (copy_to_user(tmp.entries, k_entries,
++				 min_t(unsigned int, room, tmp.entry_ct) * sizeof(struct unipair)))
++			ret = -EFAULT;
++free_k_entries1: ret1 = put_user(tmp.entry_ct, &user_ud->entry_ct);
++		kvfree(k_entries);
++		return ret ? ret : ret1;
+ 	}
+ 	return 0;
+ }
++#endif /* CONFIG_FB_GLYPH_21BIT */
+ 
+ static int vt_io_ioctl(struct vc_data *vc, unsigned int cmd, void __user *up,
+ 		bool perm)
+@@ -545,6 +724,19 @@ static int vt_io_ioctl(struct vc_data *v
+ 	case GIO_UNIMAP:
+ 		return do_unimap_ioctl(cmd, up, perm, vc);
+ 
++#ifdef CONFIG_FB_GLYPH_21BIT
++	case PIO_UNIMAP21:
++	case GIO_UNIMAP21:
++	{
++		struct unimapdesc21 __user *ud = up;
++		struct unimapdesc21 d;
++
++		if (copy_from_user(&d, ud, sizeof(d)))
++			return -EFAULT;
++		return do_unimap_ioctl21(cmd, d.entry_ct, d.entries, &ud->entry_ct, perm, vc);
++	}
++#endif
++
+ 	default:
+ 		return -ENOIOCTLCMD;
+ 	}
+@@ -1030,16 +1222,20 @@ compat_kdfontop_ioctl(struct compat_cons
+ }
+ 
+ struct compat_unimapdesc {
+-	unsigned short entry_ct;
++	u16 entry_ct;
+ 	compat_caddr_t entries;
+ };
+ 
++#ifdef CONFIG_FB_GLYPH_21BIT
+ static inline int
+ compat_unimap_ioctl(unsigned int cmd, struct compat_unimapdesc __user *user_ud,
+ 			 int perm, struct vc_data *vc)
+ {
+ 	struct compat_unimapdesc tmp;
+ 	struct unipair __user *tmp_entries;
++	struct unipair21 *tmp21_entries = NULL;
++	int ret = 0, ret1 = 0;
++	unsigned int ct = 0;
+ 
+ 	if (copy_from_user(&tmp, user_ud, sizeof tmp))
+ 		return -EFAULT;
+@@ -1048,14 +1244,86 @@ compat_unimap_ioctl(unsigned int cmd, st
+ 	case PIO_UNIMAP:
+ 		if (!perm)
+ 			return -EPERM;
+-		return con_set_unimap(vc, tmp.entry_ct, tmp_entries);
++		ret = vt__user_unipair_8_to_21(tmp.entry_ct, tmp_entries,
++					       &tmp21_entries);
++		if (ret)
++			return ret;
++		ret = con_set_unimap(vc, tmp.entry_ct, tmp21_entries);
++		kvfree(tmp21_entries);
++		return ret;
++
++	case GIO_UNIMAP:
++		if (!perm && fg_console != vc->vc_num)
++			return -EPERM;
++		tmp21_entries = kvmalloc_array(tmp.entry_ct,
++					      sizeof(struct unipair21),
++					      GFP_KERNEL);
++		if (!tmp21_entries)
++			return -ENOMEM;
++		ret = con_get_unimap(vc, tmp.entry_ct, &ct, tmp21_entries);
++		/* As much as there is room for, also if there is more. */
++		ret1 = vt_unipair_21_to__user_8(min(ct, (unsigned int)tmp.entry_ct),
++						tmp21_entries, tmp_entries);
++		if (!ret1)
++			ret1 = put_user(min(ct, (unsigned int)USHRT_MAX), &user_ud->entry_ct);
++		kvfree(tmp21_entries);
++		return ret ? ret : ret1;
++	}
++	return 0;
++}
++#else
++static inline int
++compat_unimap_ioctl(unsigned int cmd, struct compat_unimapdesc __user *user_ud,
++			 int perm, struct vc_data *vc)
++{
++	struct compat_unimapdesc tmp;
++	struct unipair __user *tmp_entries;
++	struct unipair *k_entries;
++	unsigned int room;
++	int ret = 0, ret1 = 0;
++
++	if (copy_from_user(&tmp, user_ud, sizeof(tmp)))
++		return -EFAULT;
++	tmp_entries = compat_ptr(tmp.entries);
++	switch (cmd) {
++	case PIO_UNIMAP:
++		if (!perm)
++			return -EPERM;
++		k_entries = kvmalloc_array(tmp.entry_ct,
++					  sizeof(struct unipair),
++					  GFP_KERNEL);
++		if (!k_entries)
++			return -ENOMEM;
++		if (copy_from_user(k_entries, tmp_entries,
++				   tmp.entry_ct * sizeof(struct unipair))) {
++			ret = -EFAULT;
++			goto free_k_entries;
++		}
++		ret = con_set_unimap(vc, tmp.entry_ct, k_entries);
++free_k_entries: kvfree(k_entries);
++		return ret;
+ 	case GIO_UNIMAP:
+ 		if (!perm && fg_console != vc->vc_num)
+ 			return -EPERM;
+-		return con_get_unimap(vc, tmp.entry_ct, &(user_ud->entry_ct), tmp_entries);
++		k_entries = kvmalloc_array(tmp.entry_ct, sizeof(struct unipair),
++					  GFP_KERNEL);
++		if (!k_entries)
++			return -ENOMEM;
++		room = tmp.entry_ct;
++		ret = con_get_unimap(vc, room, &tmp.entry_ct, k_entries);
++		if (ret && ret != -ENOMEM)
++			goto free_k_entries1;
++		/* As much as there is room for, also if there is more. */
++		if (copy_to_user(tmp_entries, k_entries,
++				 min_t(unsigned int, room, tmp.entry_ct) * sizeof(struct unipair)))
++			ret = -EFAULT;
++free_k_entries1: ret1 = put_user(tmp.entry_ct, &user_ud->entry_ct);
++		kvfree(k_entries);
++		return ret ? ret : ret1;
+ 	}
+ 	return 0;
+ }
++#endif /* CONFIG_FB_GLYPH_21BIT */
+ 
+ long vt_compat_ioctl(struct tty_struct *tty,
+ 	     unsigned int cmd, unsigned long arg)
+@@ -1084,6 +1352,17 @@ long vt_compat_ioctl(struct tty_struct *
+ 	case PIO_UNIMAP:
+ 	case GIO_UNIMAP:
+ 		return compat_unimap_ioctl(cmd, up, perm, vc);
++#ifdef CONFIG_FB_GLYPH_21BIT
++	case PIO_UNIMAP21:
++	case GIO_UNIMAP21:
++	{
++		struct { compat_uint_t entry_ct; compat_caddr_t entries; } d;
++
++		if (copy_from_user(&d, up, sizeof(d)))
++			return -EFAULT;
++		return do_unimap_ioctl21(cmd, d.entry_ct, compat_ptr(d.entries), up, perm, vc);
++	}
++#endif
+ 
+ 	/*
+ 	 * all these treat 'arg' as an integer
+--- a/drivers/tty/vt/vt_palette.h
++++ b/drivers/tty/vt/vt_palette.h
+@@ -0,0 +1,87 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * The 16 default colors of the virtual consoles, chosen in Kconfig.
++ *
++ * The order is that of the ANSI colors: black, red, green, yellow, blue,
++ * magenta, cyan, white, then the bright ones. Color 0 is the background of
++ * the screen and color 7 the normal text. The lists have the format of the
++ * boot options vt.default_red, vt.default_grn and vt.default_blu, which
++ * override them.
++ */
++#ifndef _VT_PALETTE_H
++#define _VT_PALETTE_H
++
++#if defined(CONFIG_FRAMEBUFFER_CONSOLE_PALETTE_MODUS_VIVENDI)
++/* Modus Vivendi, by Protesilaos Stavrou: https://protesilaos.com/emacs/modus-themes */
++#define VT_PALETTE_RED \
++	0, 255, 68, 208, 47, 254, 0, 191, \
++	89, 239, 112, 192, 121, 182, 106, 255
++#define VT_PALETTE_GRN \
++	0, 128, 188, 188, 175, 172, 211, 191, \
++	89, 139, 185, 197, 168, 160, 228, 255
++#define VT_PALETTE_BLU \
++	0, 89, 68, 0, 255, 208, 208, 191, \
++	89, 80, 0, 48, 255, 255, 185, 255
++
++#elif defined(CONFIG_FRAMEBUFFER_CONSOLE_PALETTE_CATPPUCCIN_MOCHA)
++/* Catppuccin Mocha, (c) 2021 Catppuccin, MIT: https://github.com/catppuccin/tty */
++#define VT_PALETTE_RED \
++	30, 243, 166, 249, 137, 245, 148, 186, \
++	88, 243, 166, 249, 137, 245, 148, 166
++#define VT_PALETTE_GRN \
++	30, 139, 227, 226, 180, 194, 226, 194, \
++	91, 139, 227, 226, 180, 194, 226, 173
++#define VT_PALETTE_BLU \
++	46, 168, 161, 175, 250, 231, 213, 222, \
++	112, 168, 161, 175, 250, 231, 213, 200
++
++#elif defined(CONFIG_FRAMEBUFFER_CONSOLE_PALETTE_GRUVBOX_DARK)
++/* Gruvbox Dark, by morhetz, MIT/X11: https://github.com/morhetz/gruvbox */
++#define VT_PALETTE_RED \
++	40, 204, 152, 215, 69, 177, 104, 168, \
++	146, 251, 184, 250, 131, 211, 142, 235
++#define VT_PALETTE_GRN \
++	40, 36, 151, 153, 133, 98, 157, 153, \
++	131, 73, 187, 189, 165, 134, 192, 219
++#define VT_PALETTE_BLU \
++	40, 29, 26, 33, 136, 134, 106, 132, \
++	116, 52, 38, 47, 152, 155, 124, 178
++
++#elif defined(CONFIG_FRAMEBUFFER_CONSOLE_PALETTE_NORD)
++/* Nord, (c) 2016-present Sven Greb, MIT: https://github.com/nordtheme/xresources */
++#define VT_PALETTE_RED \
++	46, 191, 163, 235, 129, 180, 136, 229, \
++	76, 191, 163, 235, 129, 180, 143, 236
++#define VT_PALETTE_GRN \
++	52, 97, 190, 203, 161, 142, 192, 233, \
++	86, 97, 190, 203, 161, 142, 188, 239
++#define VT_PALETTE_BLU \
++	64, 106, 140, 139, 193, 173, 208, 240, \
++	106, 106, 140, 139, 193, 173, 187, 244
++
++#elif defined(CONFIG_FRAMEBUFFER_CONSOLE_PALETTE_DRACULA)
++/* Dracula, (c) 2021 Dracula Theme, MIT: https://github.com/dracula/tty */
++#define VT_PALETTE_RED \
++	40, 255, 80, 241, 189, 255, 139, 248, \
++	98, 255, 112, 255, 207, 255, 151, 255
++#define VT_PALETTE_GRN \
++	42, 85, 250, 250, 147, 121, 233, 248, \
++	114, 119, 250, 184, 169, 136, 226, 255
++#define VT_PALETTE_BLU \
++	54, 85, 123, 140, 249, 198, 253, 242, \
++	164, 119, 155, 108, 255, 232, 255, 255
++
++#else
++/* the default colour table, for VGA+ colour systems */
++#define VT_PALETTE_RED \
++	0, 170, 0, 170, 0, 170, 0, 170, \
++	85, 255, 85, 255, 85, 255, 85, 255
++#define VT_PALETTE_GRN \
++	0, 0, 170, 85, 0, 0, 170, 170, \
++	85, 85, 255, 255, 85, 85, 255, 255
++#define VT_PALETTE_BLU \
++	0, 0, 0, 0, 170, 170, 170, 170, \
++	85, 85, 85, 85, 255, 255, 255, 255
++#endif
++
++#endif /* _VT_PALETTE_H */
+--- a/drivers/video/console/Kconfig
++++ b/drivers/video/console/Kconfig
+@@ -103,7 +103,7 @@ config FRAMEBUFFER_CONSOLE_DETECT_PRIMAR
+ 
+ config FRAMEBUFFER_CONSOLE_ROTATION
+        bool "Framebuffer Console Rotation"
+-       depends on FRAMEBUFFER_CONSOLE
++       depends on FRAMEBUFFER_CONSOLE && !FB_GLYPH_21BIT
+        help
+ 	 Enable display rotation for the framebuffer console.  This is done
+ 	 in software and may be significantly slower than a normally oriented
+@@ -111,6 +111,68 @@ config FRAMEBUFFER_CONSOLE_ROTATION
+ 	 such that other users of the framebuffer will remain normally
+ 	 oriented.
+ 
++config FRAMEBUFFER_CONSOLE_TRUECOLOR
++	bool "Framebuffer Console with 24-bit colors"
++	depends on FRAMEBUFFER_CONSOLE
++	help
++	  Let each character on the framebuffer console have its own 24-bit
++	  foreground and background color. Without this option the console
++	  understands the escape sequences for 256 and 24-bit colors, but
++	  shows the closest of 16 (foreground) or 8 (background) colors.
++
++	  This needs a DRM driver with fbdev emulation and at least 15 bits
++	  per pixel. A console that uses these colors needs 8 more bytes of
++	  memory per character.
++
++	  The boot option fbcon=truecolor:off disables it.
++
++	  If unsure, say N.
++
++choice
++	prompt "Default console colors"
++	depends on FRAMEBUFFER_CONSOLE_TRUECOLOR
++	default FRAMEBUFFER_CONSOLE_PALETTE_VGA
++	help
++	  The 16 colors that the virtual consoles start with, from the first
++	  boot message on. Programs that use 24-bit colors are not affected.
++
++	  The boot options vt.default_red, vt.default_grn and vt.default_blu
++	  override this choice, and setvtrgb changes the colors at run time.
++
++	  If unsure, choose Standard VGA.
++
++config FRAMEBUFFER_CONSOLE_PALETTE_VGA
++	bool "Standard VGA"
++	help
++	  The colors of an unpatched kernel.
++
++config FRAMEBUFFER_CONSOLE_PALETTE_MODUS_VIVENDI
++	bool "Modus Vivendi"
++	help
++	  High contrast on a black background.
++
++config FRAMEBUFFER_CONSOLE_PALETTE_CATPPUCCIN_MOCHA
++	bool "Catppuccin Mocha"
++	help
++	  Pastel colors on a dark blue-grey background.
++
++config FRAMEBUFFER_CONSOLE_PALETTE_GRUVBOX_DARK
++	bool "Gruvbox Dark"
++	help
++	  Warm, muted colors on a dark grey background.
++
++config FRAMEBUFFER_CONSOLE_PALETTE_NORD
++	bool "Nord"
++	help
++	  Cool, muted colors on a blue-grey background.
++
++config FRAMEBUFFER_CONSOLE_PALETTE_DRACULA
++	bool "Dracula"
++	help
++	  Vivid colors on a dark grey background.
++
++endchoice
++
+ config FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER
+ 	bool "Framebuffer Console Deferred Takeover"
+ 	depends on FB=y && FRAMEBUFFER_CONSOLE && DUMMY_CONSOLE
+--- a/drivers/video/console/dummycon.c
++++ b/drivers/video/console/dummycon.c
+@@ -10,6 +10,7 @@
+ #include <linux/kdev_t.h>
+ #include <linux/console.h>
+ #include <linux/vt_kern.h>
++#include <linux/vt_buffer.h>
+ #include <linux/screen_info.h>
+ #include <linux/init.h>
+ #include <linux/module.h>
+@@ -67,7 +68,7 @@ static void dummycon_putcs(struct vc_dat
+ 	if (!dummycon_putc_called) {
+ 		/* Ignore erases */
+ 		for (i = 0 ; i < count; i++) {
+-			if (s[i] != vc->vc_video_erase_char)
++			if (scr_readg(&s[i * GLYPH_HW]) != vc->vc_video_erase_char)
+ 				break;
+ 		}
+ 		if (i == count)
+--- a/drivers/video/console/vgacon.c
++++ b/drivers/video/console/vgacon.c
+@@ -973,8 +973,10 @@ static int vgacon_do_font_op(struct vgas
+ 				/* force hi font mask to 0, so we always clear
+ 				   the bit on either transition */
+ 				c->vc_hi_font_mask = 0x00;
++				vc_set_cell_layout(c);
+ 				clear_buffer_attributes(c);
+ 				c->vc_hi_font_mask = ch512 ? 0x0800 : 0;
++				vc_set_cell_layout(c);
+ 			}
+ 		}
+ 	}
+--- a/drivers/video/fbdev/core/bitblit.c
++++ b/drivers/video/fbdev/core/bitblit.c
+@@ -78,18 +78,17 @@ static inline void bit_putcs_aligned(str
+ 				     u32 d_pitch, u32 s_pitch, u32 cellsize,
+ 				     struct fb_image *image, u8 *buf, u8 *dst)
+ {
+-	u16 charmask = vc->vc_hi_font_mask ? 0x1ff : 0xff;
+ 	unsigned int charcnt = vc->vc_font.charcount;
++	u32 charmask = vc->vc_char_mask;
+ 	u32 idx = vc->vc_font.width >> 3;
+ 	const u8 *src;
+ 
+ 	while (cnt--) {
+-		u16 ch = scr_readw(s++) & charmask;
++		u32 ch = scr_readg_plusplus(s++) & charmask;
+ 
+ 		if (ch >= charcnt)
+ 			ch = 0;
+-		src = vc->vc_font.data + (unsigned int)ch * cellsize;
+-
++		src = vc->vc_font.data + ch * cellsize;
+ 		if (attr) {
+ 			update_attr(buf, src, attr, vc);
+ 			src = buf;
+@@ -115,15 +114,15 @@ static inline void bit_putcs_unaligned(s
+ 				       struct fb_image *image, u8 *buf,
+ 				       u8 *dst)
+ {
+-	u16 charmask = vc->vc_hi_font_mask ? 0x1ff : 0xff;
+ 	unsigned int charcnt = vc->vc_font.charcount;
++	u32 charmask = vc->vc_char_mask;
+ 	u32 shift_low = 0, mod = vc->vc_font.width % 8;
+ 	u32 shift_high = 8;
+ 	u32 idx = vc->vc_font.width >> 3;
+ 	const u8 *src;
+ 
+ 	while (cnt--) {
+-		u16 ch = scr_readw(s++) & charmask;
++		u32 ch = scr_readg_plusplus(s++) & charmask;
+ 
+ 		if (ch >= charcnt)
+ 			ch = 0;
+@@ -160,7 +159,7 @@ static void bit_putcs(struct vc_data *vc
+ 	u32 scan_align = info->pixmap.scan_align - 1;
+ 	u32 buf_align = info->pixmap.buf_align - 1;
+ 	u32 mod = vc->vc_font.width % 8, cnt, pitch, size;
+-	u32 attribute = get_attribute(info, scr_readw(s));
++	u32 attribute = get_attribute(vc, info, scr_readg(s));
+ 	u8 *dst, *buf = NULL;
+ 
+ 	image.fg_color = fg;
+@@ -217,7 +216,7 @@ static void bit_putcs(struct vc_data *vc
+ 
+ 		image.dx += cnt * vc->vc_font.width;
+ 		count -= cnt;
+-		s += cnt;
++		s += GLYPH_HW * cnt;
+ 	}
+ 
+ 	/* buf is always NULL except when in monochrome mode, so in this case
+@@ -264,7 +263,7 @@ static void bit_cursor(struct vc_data *v
+ {
+ 	struct fb_cursor cursor;
+ 	struct fbcon_par *par = info->fbcon_par;
+-	unsigned short charmask = vc->vc_hi_font_mask ? 0x1ff : 0xff;
++	unsigned int charmask = vc->vc_char_mask;
+ 	int w = DIV_ROUND_UP(vc->vc_font.width, 8), c;
+ 	int y = real_y(par->p, vc->state.y);
+ 	int attribute, use_sw = vc->vc_cursor_type & CUR_SW;
+@@ -276,8 +275,8 @@ static void bit_cursor(struct vc_data *v
+ 	if (!vc->vc_font.data)
+ 		return;
+ 
+-	c = scr_readw((u16 *) vc->vc_pos);
+-	attribute = get_attribute(info, c);
++	c = scr_readg((u16 *) vc->vc_pos);
++	attribute = get_attribute(vc, info, c);
+ 	c &= charmask;
+ 
+ 	/* Clamp to font size, same as bit_putcs_aligned() */
+--- a/drivers/video/fbdev/core/fbcon.c
++++ b/drivers/video/fbdev/core/fbcon.c
+@@ -71,6 +71,7 @@
+ #include <linux/slab.h>
+ #include <linux/fb.h>
+ #include <linux/vt_kern.h>
++#include <linux/vt_rgb.h>
+ #include <linux/selection.h>
+ #include <linux/font.h>
+ #include <linux/smp.h>
+@@ -176,6 +177,9 @@ static const struct consw fb_con;
+ 
+ static bool fbcon_cursor_blink = true;
+ 
++/* Allow direct colors, if the framebuffer can do it. */
++static bool fbcon_truecolor = true;
++
+ #define divides(a, b)	((!(a) || (b)%(a)) ? 0 : 1)
+ 
+ /*
+@@ -313,20 +317,21 @@ static inline bool fbcon_is_active(struc
+ }
+ 
+ static int get_color(struct vc_data *vc, struct fb_info *info,
+-		     u16 c, bool is_fg)
++		     u32 c, bool is_fg)
+ {
+ 	int depth = fb_get_color_depth(&info->var, &info->fix);
+ 	int color = 0;
+ 
+ 	if (console_blanked) {
+-		unsigned short charmask = vc->vc_hi_font_mask ? 0x1ff : 0xff;
++		unsigned int charmask = vc->vc_char_mask;
+ 
+ 		c = vc->vc_video_erase_char & charmask;
+ 	}
+ 
+ 	if (depth != 1)
+-		color = (is_fg) ? attr_fgcol((vc->vc_hi_font_mask) ? 9 : 8, c)
+-			: attr_bgcol((vc->vc_hi_font_mask) ? 13 : 12, c);
++		color = (is_fg) ? ((c >> vc->vc_attr_shift_pos) & 0x0f)
++			: ((c & vc->vc_attr_mask) >>
++			   (vc->vc_attr_shift_pos + 4));
+ 
+ 	switch (depth) {
+ 	case 1:
+@@ -379,22 +384,78 @@ static int get_color(struct vc_data *vc,
+ 	return color;
+ }
+ 
+-static int get_fg_color(struct vc_data *vc, struct fb_info *info, u16 c)
++/* Can characters on this framebuffer have direct colors? */
++static bool fbcon_can_do_rgb(const struct fb_info *info)
++{
++	return IS_ENABLED(CONFIG_FRAMEBUFFER_CONSOLE_TRUECOLOR) &&
++	       fbcon_truecolor &&
++	       (info->flags & FBINFO_DIRECT_PALETTE) &&
++	       info->pseudo_palette &&
++	       info->fix.visual == FB_VISUAL_TRUECOLOR &&
++	       info->var.red.length >= 5 && info->var.red.length <= 16 &&
++	       info->var.green.length >= 5 && info->var.green.length <= 16 &&
++	       info->var.blue.length >= 5 && info->var.blue.length <= 16;
++}
++
++static u32 fbcon_rgb_channel(u8 value, const struct fb_bitfield *field)
++{
++	return (u32)(value * 0x101 >> (16 - field->length)) << field->offset;
++}
++
++/*
++ * Get the palette entry to draw with. A direct color is put in entry @slot,
++ * where it is valid until the next call.
++ */
++static int fbcon_rgb_color(struct fb_info *info, u32 rgb, int slot, int color)
++{
++	const struct fb_var_screeninfo *var = &info->var;
++	u32 pixel;
++
++	if (rgb & VC_RGB_INDEX)
++		return rgb & 0x0f;
++	if (!(rgb & VC_RGB_DIRECT))
++		return color;
++
++	pixel = fbcon_rgb_channel(rgb >> 16, &var->red) |
++		fbcon_rgb_channel(rgb >> 8, &var->green) |
++		fbcon_rgb_channel(rgb, &var->blue);
++	if (var->transp.length)
++		pixel |= GENMASK(var->transp.length - 1, 0) << var->transp.offset;
++
++	((u32 *)info->pseudo_palette)[slot] = pixel;
++	return slot;
++}
++
++static int get_fg_color(struct vc_data *vc, struct fb_info *info, u32 c)
+ {
+ 	return get_color(vc, info, c, true);
+ }
+ 
+-static int get_bg_color(struct vc_data *vc, struct fb_info *info, u16 c)
++static int get_bg_color(struct vc_data *vc, struct fb_info *info, u32 c)
+ {
+ 	return get_color(vc, info, c, false);
+ }
+ 
++/* Get the colors to draw character @c with. @rgb may be NULL. */
++static void fbcon_get_colors(struct vc_data *vc, struct fb_info *info, u32 c,
++			     const struct vc_rgb *rgb, int *fg, int *bg)
++{
++	*fg = get_fg_color(vc, info, c);
++	*bg = get_bg_color(vc, info, c);
++
++	if (!rgb || console_blanked || !fbcon_can_do_rgb(info))
++		return;
++
++	*fg = fbcon_rgb_color(info, rgb->fg, FB_PSEUDO_PALETTE_FG, *fg);
++	*bg = fbcon_rgb_color(info, rgb->bg, FB_PSEUDO_PALETTE_BG, *bg);
++}
++
+ static void fb_flashcursor(struct work_struct *work)
+ {
+ 	struct fbcon_par *par = container_of(work, struct fbcon_par, cursor_work.work);
+ 	struct fb_info *info;
+ 	struct vc_data *vc = NULL;
+-	int c;
++	int c, fg, bg;
+ 	bool enable;
+ 	int ret;
+ 
+@@ -419,11 +480,11 @@ static void fb_flashcursor(struct work_s
+ 		return;
+ 	}
+ 
+-	c = scr_readw((u16 *) vc->vc_pos);
++	c = scr_readg((u16 *) vc->vc_pos);
+ 	enable = par->cursor_flash && !par->cursor_state.enable;
+-	par->bitops->cursor(vc, info, enable,
+-			    get_fg_color(vc, info, c),
+-			    get_bg_color(vc, info, c));
++	fbcon_get_colors(vc, info, c, vc_rgb_cell(vc, (u16 *)vc->vc_pos),
++			 &fg, &bg);
++	par->bitops->cursor(vc, info, enable, fg, bg);
+ 
+ 	/*
+ 	 * Re-arm under console_lock so that a concurrent
+@@ -572,6 +633,15 @@ static int __init fb_console_setup(char
+ 			continue;
+ 		}
+ 
++		if (!strncmp(options, "truecolor:", 10)) {
++			options += 10;
++			if (!strcmp(options, "off"))
++				fbcon_truecolor = false;
++			else if (!strcmp(options, "on"))
++				fbcon_truecolor = true;
++			continue;
++		}
++
+ 		if (!strncmp(options, "margin:", 7)) {
+ 			options += 7;
+ 			if (*options)
+@@ -686,7 +756,9 @@ static void fbcon_prepare_logo(struct vc
+ 	 * if black and white framebuffer.
+ 	 */
+ 	if (fb_get_color_depth(&info->var, &info->fix) == 1)
+-		erase &= ~0x400;
++		erase &= ~(0x04 << vc->vc_attr_shift_pos);
++	/* the code below doesn't move the direct colors with the text */
++	vc_rgb_forget(vc);
+ 	logo_height = fb_prepare_logo(info, par->rotate);
+ 	logo_lines = DIV_ROUND_UP(logo_height, vc->vc_font.height);
+ 	logo_lines = min(logo_lines, rows);
+@@ -699,27 +771,33 @@ static void fbcon_prepare_logo(struct vc
+ 	q = (unsigned short *) (vc->vc_origin +
+ 				vc->vc_size_row * rows);
+ 	step = logo_lines * cols;
+-	for (r = q - logo_lines * cols; r < q; r++)
+-		if (scr_readw(r) != vc->vc_video_erase_char)
++	for (r = q - logo_lines * cols * GLYPH_HW; r < q; r += GLYPH_HW)
++		if (scr_readg(r) != vc->vc_video_erase_char)
+ 			break;
+ 	if (r != q && new_rows >= rows + logo_lines) {
+-		save = kmalloc(array3_size(logo_lines, new_cols, 2),
++		save = kmalloc(array3_size(logo_lines, new_cols, GLYPH_SZ),
+ 			       GFP_KERNEL);
+ 		if (save) {
+ 			int i = min(cols, new_cols);
+-			scr_memsetw(save, erase, array3_size(logo_lines, new_cols, 2));
+-			r = q - step;
+-			for (cnt = 0; cnt < logo_lines; cnt++, r += i)
+-				scr_memcpyw(save + cnt * new_cols, r, 2 * i);
++			scr_memset_worl(save, erase, array3_size(logo_lines,
++								 new_cols,
++								 GLYPH_SZ));
++			r = q - step * GLYPH_HW;
++			for (cnt = 0; cnt < logo_lines;
++			     cnt++, r += i * GLYPH_HW)
++				scr_memcpyw(save +
++					    cnt * new_cols * GLYPH_HW,
++					    r, GLYPH_SZ * i);
+ 			r = q;
+ 		}
+ 	}
+ 	if (r == q) {
+ 		/* We can scroll screen down */
+-		r = q - step - cols;
++		r = q - (step + cols) * GLYPH_HW;
+ 		for (cnt = rows - logo_lines; cnt > 0; cnt--) {
+-			scr_memcpyw(r + step, r, vc->vc_size_row);
+-			r -= cols;
++			scr_memcpyw(r + step * GLYPH_HW,
++				    r, vc->vc_size_row);
++			r -= cols * GLYPH_HW;
+ 		}
+ 		if (!save) {
+ 			int lines;
+@@ -731,9 +809,9 @@ static void fbcon_prepare_logo(struct vc
+ 			vc->vc_pos += lines * vc->vc_size_row;
+ 		}
+ 	}
+-	scr_memsetw((unsigned short *) vc->vc_origin,
+-		    erase,
+-		    vc->vc_size_row * logo_lines);
++	scr_memset_worl((unsigned short *) vc->vc_origin,
++			erase,
++			vc->vc_size_row * logo_lines);
+ 
+ 	if (con_is_visible(vc) && vc->vc_mode == KD_TEXT) {
+ 		fbcon_clear_margins(vc, 0);
+@@ -744,7 +822,7 @@ static void fbcon_prepare_logo(struct vc
+ 		q = (unsigned short *) (vc->vc_origin +
+ 					vc->vc_size_row *
+ 					rows);
+-		scr_memcpyw(q, save, array3_size(logo_lines, new_cols, 2));
++		scr_memcpyw(q, save, array3_size(logo_lines, new_cols, GLYPH_SZ));
+ 		vc->state.y += logo_lines;
+ 		vc->vc_pos += logo_lines * vc->vc_size_row;
+ 		kfree(save);
+@@ -1186,14 +1264,11 @@ static void fbcon_init(struct vc_data *v
+ 	}
+ 
+ 	vc->vc_can_do_color = (fb_get_color_depth(&info->var, &info->fix)!=1);
+-	vc->vc_complement_mask = vc->vc_can_do_color ? 0x7700 : 0x0800;
+-	if (vc->vc_font.charcount == 256) {
+-		vc->vc_hi_font_mask = 0;
+-	} else {
+-		vc->vc_hi_font_mask = 0x100;
+-		if (vc->vc_can_do_color)
+-			vc->vc_complement_mask <<= 1;
+-	}
++	vc->vc_can_do_rgb = fbcon_can_do_rgb(info);
++	vc->vc_hi_font_mask = vc->vc_font.charcount == 256 ? 0 : 0x100;
++	vc_set_cell_layout(vc);
++	vc->vc_complement_mask = (vc->vc_can_do_color ? 0x77 : 0x08) <<
++		vc->vc_attr_shift_pos;
+ 
+ 	if (!*svc->uni_pagedict_loc)
+ 		con_set_default_unimap(svc);
+@@ -1278,7 +1353,9 @@ static void fbcon_free_font(struct fbcon
+ 	}
+ }
+ 
++#ifndef CONFIG_FB_GLYPH_21BIT
+ static void set_vc_hi_font(struct vc_data *vc, bool set);
++#endif
+ 
+ static void fbcon_release_all(void)
+ {
+@@ -1334,8 +1411,10 @@ finished:
+ 	fbcon_free_font(p);
+ 	vc->vc_font.data = NULL;
+ 
++#ifndef CONFIG_FB_GLYPH_21BIT
+ 	if (vc->vc_hi_font_mask && vc->vc_screenbuf)
+ 		set_vc_hi_font(vc, false);
++#endif
+ 
+ 	if (!con_is_bound(&fb_con))
+ 		fbcon_release_all();
+@@ -1397,8 +1476,9 @@ static void __fbcon_clear(struct vc_data
+ 		fbcon_clear_margins(vc, 0);
+ 	}
+ 
+-	fg = get_color(vc, info, vc->vc_video_erase_char, 1);
+-	bg = get_color(vc, info, vc->vc_video_erase_char, 0);
++	fbcon_get_colors(vc, info, vc->vc_video_erase_char,
++			 vc->vc_rgb_cells ? &vc->vc_rgb_erase_attr : NULL,
++			 &fg, &bg);
+ 	/* Split blits that cross physical y_wrap boundary */
+ 
+ 	y_break = p->vrows - p->yscroll;
+@@ -1417,17 +1497,45 @@ static void fbcon_clear(struct vc_data *
+ 	__fbcon_clear(vc, sy, sx, 1, width);
+ }
+ 
+-static void fbcon_putcs(struct vc_data *vc, const u16 *s, unsigned int count,
+-			unsigned int ypos, unsigned int xpos)
++/* All characters must have the same attribute and the direct colors @rgb. */
++static void fbcon_putcs_rgb(struct vc_data *vc, const u16 *s, unsigned int count,
++			    unsigned int ypos, unsigned int xpos,
++			    const struct vc_rgb *rgb)
+ {
+ 	struct fb_info *info = fbcon_info_from_console(vc->vc_num);
+ 	struct fbcon_display *p = &fb_display[vc->vc_num];
+ 	struct fbcon_par *par = info->fbcon_par;
++	int fg, bg;
+ 
+-	if (fbcon_is_active(vc, info))
++	if (fbcon_is_active(vc, info)) {
++		fbcon_get_colors(vc, info, scr_readg(s), rgb, &fg, &bg);
+ 		par->bitops->putcs(vc, info, s, count, real_y(p, ypos), xpos,
+-				   get_fg_color(vc, info, scr_readw(s)),
+-				   get_bg_color(vc, info, scr_readw(s)));
++				   fg, bg);
++	}
++}
++
++/*
++ * @s is not always in the screen buffer, so take the direct colors from the
++ * position on the screen.
++ */
++static void fbcon_putcs(struct vc_data *vc, const u16 *s, unsigned int count,
++			unsigned int ypos, unsigned int xpos)
++{
++	const u16 *pos = (u16 *)(vc->vc_origin + ypos * vc->vc_size_row) +
++			 xpos * GLYPH_HW;
++
++	fbcon_putcs_rgb(vc, s, count, ypos, xpos, vc_rgb_cell(vc, pos));
++}
++
++/*
++ * Draw characters from the screen buffer, not necessarily at the place on the
++ * screen where they belong.
++ */
++static void fbcon_putcs_from(struct vc_data *vc, const u16 *s,
++			     unsigned int count, unsigned int ypos,
++			     unsigned int xpos)
++{
++	fbcon_putcs_rgb(vc, s, count, ypos, xpos, vc_rgb_cell(vc, s));
+ }
+ 
+ static void fbcon_clear_margins(struct vc_data *vc, int bottom_only)
+@@ -1443,7 +1551,8 @@ static void fbcon_cursor(struct vc_data
+ {
+ 	struct fb_info *info = fbcon_info_from_console(vc->vc_num);
+ 	struct fbcon_par *par = info->fbcon_par;
+- 	int c = scr_readw((u16 *) vc->vc_pos);
++	int c = scr_readg((u16 *) vc->vc_pos);
++	int fg, bg;
+ 
+ 	par->cur_blink_jiffies = msecs_to_jiffies(vc->vc_cur_blink_ms);
+ 
+@@ -1460,9 +1569,9 @@ static void fbcon_cursor(struct vc_data
+ 	if (!par->bitops->cursor)
+ 		return;
+ 
+-	par->bitops->cursor(vc, info, enable,
+-			    get_fg_color(vc, info, c),
+-			    get_bg_color(vc, info, c));
++	fbcon_get_colors(vc, info, c, vc_rgb_cell(vc, (u16 *)vc->vc_pos),
++			 &fg, &bg);
++	par->bitops->cursor(vc, info, enable, fg, bg);
+ }
+ 
+ static int scrollback_phys_max = 0;
+@@ -1507,16 +1616,13 @@ static void fbcon_set_disp(struct fb_inf
+ 	var->xoffset = info->var.xoffset;
+ 	fb_set_var(info, var);
+ 	par->var = info->var;
+-	vc->vc_can_do_color = (fb_get_color_depth(&info->var, &info->fix)!=1);
+-	vc->vc_complement_mask = vc->vc_can_do_color ? 0x7700 : 0x0800;
+-	if (vc->vc_font.charcount == 256) {
+-		vc->vc_hi_font_mask = 0;
+-	} else {
+-		vc->vc_hi_font_mask = 0x100;
+-		if (vc->vc_can_do_color)
+-			vc->vc_complement_mask <<= 1;
+-	}
+-
++	vc->vc_can_do_rgb = fbcon_can_do_rgb(info);
++	vc->vc_hi_font_mask = vc->vc_font.charcount == 256 ? 0 : 0x100;
++	vc_set_cell_layout(vc);
++
++	vc->vc_can_do_color = (fb_get_color_depth(&info->var, &info->fix) != 1);
++	vc->vc_complement_mask = (vc->vc_can_do_color ? 0x77 : 0x08) <<
++		vc->vc_attr_shift_pos;
+ 	if (!*svc->uni_pagedict_loc)
+ 		con_set_default_unimap(svc);
+ 	if (!*vc->uni_pagedict_loc)
+@@ -1675,25 +1781,28 @@ static void fbcon_redraw_move(struct vc_
+ 	while (count--) {
+ 		unsigned short *start = s;
+ 		unsigned short *le = advance_row(s, 1);
+-		unsigned short c;
++		unsigned int c;
+ 		int x = 0;
+-		unsigned short attr = 1;
++		unsigned int attr = 1;
+ 
+ 		do {
+-			c = scr_readw(s);
+-			if (attr != (c & 0xff00)) {
+-				attr = c & 0xff00;
++			c = scr_readg(s);
++			if (attr != (c & vc->vc_attr_mask) ||
++			    !vc_rgb_same(vc, start, s)) {
++				attr = c & vc->vc_attr_mask;
+ 				if (s > start) {
+-					fbcon_putcs(vc, start, s - start,
++					fbcon_putcs_from(vc, start,
++						    (s - start) / GLYPH_HW,
+ 						    dy, x);
+-					x += s - start;
++					x += (s - start) / GLYPH_HW;
+ 					start = s;
+ 				}
+ 			}
+-			s++;
++			s += GLYPH_HW;
+ 		} while (s < le);
+ 		if (s > start)
+-			fbcon_putcs(vc, start, s - start, dy, x);
++			fbcon_putcs_from(vc, start, (s - start) / GLYPH_HW,
++				    dy, x);
+ 		dy++;
+ 	}
+ }
+@@ -1704,37 +1813,38 @@ static void fbcon_redraw_blit(struct vc_
+ 	int offset = ycount * vc->vc_cols;
+ 	unsigned short *d = (unsigned short *)
+ 	    (vc->vc_origin + vc->vc_size_row * line);
+-	unsigned short *s = d + offset;
++	unsigned short *s = d + ((long) offset) * GLYPH_HW;
+ 	struct fbcon_par *par = info->fbcon_par;
+ 
+ 	while (count--) {
+ 		unsigned short *start = s;
+ 		unsigned short *le = advance_row(s, 1);
+-		unsigned short c;
++		unsigned int c;
+ 		int x = 0;
+ 
+ 		do {
+-			c = scr_readw(s);
++			c = scr_readg(s);
+ 
+-			if (c == scr_readw(d)) {
++			if (c == scr_readg(d) && vc_rgb_same(vc, s, d)) {
+ 				if (s > start) {
+ 					par->bitops->bmove(vc, info, line + ycount, x,
+-							   line, x, 1, s - start);
+-					x += s - start + 1;
+-					start = s + 1;
++							   line, x, 1,
++							   (s - start) / GLYPH_HW);
++					x += (s - start) / GLYPH_HW + 1;
++					start = s + GLYPH_HW;
+ 				} else {
+ 					x++;
+-					start++;
++					start += GLYPH_HW;
+ 				}
+ 			}
+ 
+-			scr_writew(c, d);
+-			s++;
+-			d++;
++			vc_rgb_move(vc, d, s, 1);
++			scr_writeg_plusplus(c, d++);
++			s += GLYPH_HW;
+ 		} while (s < le);
+ 		if (s > start)
+ 			par->bitops->bmove(vc, info, line + ycount, x, line, x, 1,
+-					     s - start);
++					   (s - start) / GLYPH_HW);
+ 		if (ycount > 0)
+ 			line++;
+ 		else {
+@@ -1750,43 +1860,56 @@ static void fbcon_redraw(struct vc_data
+ {
+ 	unsigned short *d = (unsigned short *)
+ 	    (vc->vc_origin + vc->vc_size_row * line);
+-	unsigned short *s = d + offset;
++	unsigned short *s = d + ((long) offset) * GLYPH_HW;
+ 
+ 	while (count--) {
+ 		unsigned short *start = s;
+ 		unsigned short *le = advance_row(s, 1);
+-		unsigned short c;
++		unsigned int c;
+ 		int x = 0;
+-		unsigned short attr = 1;
++		unsigned int attr = 1;
++		/* Direct colors at d, s and start, or NULL. */
++		struct vc_rgb *rgb_d = vc_rgb_cell(vc, d);
++		const struct vc_rgb *rgb_s = vc_rgb_cell(vc, s);
++		const struct vc_rgb *rgb_start = rgb_s;
++		bool rgb = rgb_d && rgb_s;
+ 
+ 		do {
+-			c = scr_readw(s);
+-			if (attr != (c & 0xff00)) {
+-				attr = c & 0xff00;
++			c = scr_readg(s);
++			if (attr != (c & vc->vc_attr_mask) ||
++			    (rgb && !vc_rgb_equal(rgb_start, rgb_s))) {
++				attr = c & vc->vc_attr_mask;
+ 				if (s > start) {
+-					fbcon_putcs(vc, start, s - start,
+-						    line, x);
+-					x += s - start;
++					fbcon_putcs_rgb(vc, start,
++							(s - start) / GLYPH_HW,
++							line, x, rgb_start);
++					x += (s - start) / GLYPH_HW;
+ 					start = s;
++					rgb_start = rgb_s;
+ 				}
+ 			}
+-			if (c == scr_readw(d)) {
++			if (c == scr_readg(d) &&
++			    (!rgb || vc_rgb_equal(rgb_s, rgb_d))) {
+ 				if (s > start) {
+-					fbcon_putcs(vc, start, s - start,
+-						     line, x);
+-					x += s - start + 1;
+-					start = s + 1;
++					fbcon_putcs_rgb(vc, start,
++							(s - start) / GLYPH_HW,
++							line, x, rgb_start);
++					x += (s - start) / GLYPH_HW + 1;
+ 				} else {
+ 					x++;
+-					start++;
+ 				}
++				start = s + GLYPH_HW;
++				if (rgb)
++					rgb_start = rgb_s + 1;
+ 			}
+-			scr_writew(c, d);
+-			s++;
+-			d++;
++			scr_writeg_plusplus(c, d++);
++			if (rgb)
++				*rgb_d++ = *rgb_s++;
++			s += GLYPH_HW;
+ 		} while (s < le);
+ 		if (s > start)
+-			fbcon_putcs(vc, start, s - start, line, x);
++			fbcon_putcs_rgb(vc, start, (s - start) / GLYPH_HW,
++					line, x, rgb_start);
+ 		if (offset > 0)
+ 			line++;
+ 		else {
+@@ -1890,11 +2013,14 @@ static bool fbcon_scroll(struct vc_data
+ 			fbcon_redraw_blit(vc, info, p, t, b - t - count,
+ 				     count);
+ 			__fbcon_clear(vc, b - count, 0, count, vc->vc_cols);
+-			scr_memsetw((unsigned short *) (vc->vc_origin +
++			scr_memset_worl((unsigned short *) (vc->vc_origin +
+ 							vc->vc_size_row *
+ 							(b - count)),
+ 				    vc->vc_video_erase_char,
+ 				    vc->vc_size_row * count);
++			vc_rgb_erase(vc, (u16 *)(vc->vc_origin +
++						 vc->vc_size_row * (b - count)),
++				     vc->vc_cols * count);
+ 			return true;
+ 
+ 		case SCROLL_WRAP_MOVE:
+@@ -1961,11 +2087,14 @@ static bool fbcon_scroll(struct vc_data
+ 			fbcon_redraw(vc, t, b - t - count,
+ 				     count * vc->vc_cols);
+ 			__fbcon_clear(vc, b - count, 0, count, vc->vc_cols);
+-			scr_memsetw((unsigned short *) (vc->vc_origin +
++			scr_memset_worl((unsigned short *) (vc->vc_origin +
+ 							vc->vc_size_row *
+ 							(b - count)),
+ 				    vc->vc_video_erase_char,
+ 				    vc->vc_size_row * count);
++			vc_rgb_erase(vc, (u16 *)(vc->vc_origin +
++						 vc->vc_size_row * (b - count)),
++				     vc->vc_cols * count);
+ 			return true;
+ 		}
+ 		break;
+@@ -1978,11 +2107,14 @@ static bool fbcon_scroll(struct vc_data
+ 			fbcon_redraw_blit(vc, info, p, b - 1, b - t - count,
+ 				     -count);
+ 			__fbcon_clear(vc, t, 0, count, vc->vc_cols);
+-			scr_memsetw((unsigned short *) (vc->vc_origin +
++			scr_memset_worl((unsigned short *) (vc->vc_origin +
+ 							vc->vc_size_row *
+ 							t),
+ 				    vc->vc_video_erase_char,
+ 				    vc->vc_size_row * count);
++			vc_rgb_erase(vc, (u16 *)(vc->vc_origin +
++						 vc->vc_size_row * t),
++				     vc->vc_cols * count);
+ 			return true;
+ 
+ 		case SCROLL_WRAP_MOVE:
+@@ -2047,11 +2179,14 @@ static bool fbcon_scroll(struct vc_data
+ 			fbcon_redraw(vc, b - 1, b - t - count,
+ 				     -count * vc->vc_cols);
+ 			__fbcon_clear(vc, t, 0, count, vc->vc_cols);
+-			scr_memsetw((unsigned short *) (vc->vc_origin +
++			scr_memset_worl((unsigned short *) (vc->vc_origin +
+ 							vc->vc_size_row *
+ 							t),
+ 				    vc->vc_video_erase_char,
+ 				    vc->vc_size_row * count);
++			vc_rgb_erase(vc, (u16 *)(vc->vc_origin +
++						 vc->vc_size_row * t),
++				     vc->vc_cols * count);
+ 			return true;
+ 		}
+ 	}
+@@ -2190,6 +2325,7 @@ static bool fbcon_switch(struct vc_data
+ 	if (logo_shown >= 0) {
+ 		struct vc_data *conp2 = vc_cons[logo_shown].d;
+ 
++
+ 		if (conp2->vc_top == logo_lines
+ 		    && conp2->vc_bottom == conp2->vc_rows)
+ 			conp2->vc_top = 0;
+@@ -2256,10 +2392,9 @@ static bool fbcon_switch(struct vc_data
+ 	}
+ 
+ 	vc->vc_can_do_color = (fb_get_color_depth(&info->var, &info->fix)!=1);
+-	vc->vc_complement_mask = vc->vc_can_do_color ? 0x7700 : 0x0800;
+-
+-	if (vc->vc_font.charcount > 256)
+-		vc->vc_complement_mask <<= 1;
++	vc->vc_can_do_rgb = fbcon_can_do_rgb(info);
++	vc->vc_complement_mask = (vc->vc_can_do_color ? 0x77 : 0x08) <<
++		vc->vc_attr_shift_pos;
+ 
+ 	updatescrollmode(p, info, vc);
+ 
+@@ -2296,7 +2431,7 @@ static bool fbcon_switch(struct vc_data
+ 		update_region(vc,
+ 			      vc->vc_origin + vc->vc_size_row * vc->vc_top,
+ 			      vc->vc_size_row * (vc->vc_bottom -
+-						 vc->vc_top) / 2);
++						 vc->vc_top) / GLYPH_SZ);
+ 		return false;
+ 	}
+ 	return true;
+@@ -2306,14 +2441,16 @@ static void fbcon_generic_blank(struct v
+ 				int blank)
+ {
+ 	if (blank) {
+-		unsigned short charmask = vc->vc_hi_font_mask ?
+-			0x1ff : 0xff;
+-		unsigned short oldc;
++		unsigned int charmask = vc->vc_char_mask;
++		unsigned int oldc;
++		struct vc_rgb old_rgb = vc->vc_rgb_erase_attr;
+ 
+ 		oldc = vc->vc_video_erase_char;
+ 		vc->vc_video_erase_char &= charmask;
++		vc->vc_rgb_erase_attr = (struct vc_rgb){};
+ 		__fbcon_clear(vc, 0, 0, vc->vc_rows, vc->vc_cols);
+ 		vc->vc_video_erase_char = oldc;
++		vc->vc_rgb_erase_attr = old_rgb;
+ 	}
+ }
+ 
+@@ -2367,71 +2504,66 @@ static int fbcon_get_font(struct vc_data
+ 	font->height = vc->vc_font.height;
+ 	if (font->height > vpitch)
+ 		return -ENOSPC;
+-	font->charcount = vc->vc_hi_font_mask ? 512 : 256;
++	font->charcount = vc->vc_font.charcount;
++	if (!font->data)
++		return 0;
+ 
+ 	return font_data_export(p->fontdata, font, vpitch);
+ }
+ 
++#ifndef CONFIG_FB_GLYPH_21BIT
+ /* set/clear vc_hi_font_mask and update vc attrs accordingly */
+ static void set_vc_hi_font(struct vc_data *vc, bool set)
+ {
+ 	if (!set) {
+ 		vc->vc_hi_font_mask = 0;
+-		if (vc->vc_can_do_color) {
+-			vc->vc_complement_mask >>= 1;
+-			vc->vc_s_complement_mask >>= 1;
+-		}
++		vc_set_cell_layout(vc);
++		vc->vc_complement_mask >>= 1;
++		vc->vc_s_complement_mask >>= 1;
+ 
+ 		/* ++Edmund: reorder the attribute bits */
+-		if (vc->vc_can_do_color) {
++		{
+ 			unsigned short *cp =
+ 			    (unsigned short *) vc->vc_origin;
+-			int count = vc->vc_screenbuf_size / 2;
+-			unsigned short c;
+-			for (; count > 0; count--, cp++) {
+-				c = scr_readw(cp);
+-				scr_writew(((c & 0xfe00) >> 1) |
+-					   (c & 0xff), cp);
++			int count = vc->vc_screenbuf_size / GLYPH_SZ;
++			unsigned int c;
++
++			for (; count > 0; count--) {
++				c = scr_readg(cp);
++				scr_writeg_plusplus(((c & 0xfe00) >> 1) |
++						    (c & 0xff), cp++);
+ 			}
+ 			c = vc->vc_video_erase_char;
+ 			vc->vc_video_erase_char =
+ 			    ((c & 0xfe00) >> 1) | (c & 0xff);
+-			vc->vc_attr >>= 1;
+ 		}
+ 	} else {
+ 		vc->vc_hi_font_mask = 0x100;
+-		if (vc->vc_can_do_color) {
+-			vc->vc_complement_mask <<= 1;
+-			vc->vc_s_complement_mask <<= 1;
+-		}
++		vc_set_cell_layout(vc);
++		vc->vc_complement_mask <<= 1;
++		vc->vc_s_complement_mask <<= 1;
+ 
+ 		/* ++Edmund: reorder the attribute bits */
+ 		{
+ 			unsigned short *cp =
+ 			    (unsigned short *) vc->vc_origin;
+-			int count = vc->vc_screenbuf_size / 2;
+-			unsigned short c;
+-			for (; count > 0; count--, cp++) {
+-				unsigned short newc;
+-				c = scr_readw(cp);
+-				if (vc->vc_can_do_color)
+-					newc =
+-					    ((c & 0xff00) << 1) | (c &
+-								   0xff);
+-				else
+-					newc = c & ~0x100;
+-				scr_writew(newc, cp);
++			int count = vc->vc_screenbuf_size / GLYPH_SZ;
++			unsigned int c;
++
++			for (; count > 0; count--) {
++				unsigned int newc;
++
++				c = scr_readg(cp);
++				newc = ((c & 0xff00) << 1) | (c & 0xff);
++				scr_writeg_plusplus(newc, cp++);
+ 			}
+ 			c = vc->vc_video_erase_char;
+-			if (vc->vc_can_do_color) {
+-				vc->vc_video_erase_char =
+-				    ((c & 0xff00) << 1) | (c & 0xff);
+-				vc->vc_attr <<= 1;
+-			} else
+-				vc->vc_video_erase_char = c & ~0x100;
++			vc->vc_video_erase_char =
++			    ((c & 0xff00) << 1) | (c & 0xff);
+ 		}
+ 	}
+ }
++#endif
+ 
+ static int fbcon_do_set_font(struct vc_data *vc, int w, int h, int charcount,
+ 			     font_data_t *data)
+@@ -2442,7 +2574,9 @@ static int fbcon_do_set_font(struct vc_d
+ 	int resize, ret, old_width, old_height, old_charcount;
+ 	font_data_t *old_fontdata = p->fontdata;
+ 	const u8 *old_data = vc->vc_font.data;
++#ifndef CONFIG_FB_GLYPH_21BIT
+ 	unsigned short old_hi_font_mask = vc->vc_hi_font_mask;
++#endif
+ #ifdef CONFIG_FRAMEBUFFER_CONSOLE_ROTATION
+ 	struct fbcon_rotated saved_rotated = { };
+ 	bool rotated_saved = false;
+@@ -2460,10 +2594,13 @@ static int fbcon_do_set_font(struct vc_d
+ 	vc->vc_font.width = w;
+ 	vc->vc_font.height = h;
+ 	vc->vc_font.charcount = charcount;
+-	if (vc->vc_hi_font_mask && charcount == 256)
+-		set_vc_hi_font(vc, false);
+-	else if (!vc->vc_hi_font_mask && charcount == 512)
++
++#ifndef CONFIG_FB_GLYPH_21BIT
++	if (charcount == 512 && !vc->vc_hi_font_mask)
+ 		set_vc_hi_font(vc, true);
++	else if (charcount == 256 && vc->vc_hi_font_mask)
++		set_vc_hi_font(vc, false);
++#endif
+ 
+ 	/*
+ 	 * Select the console's blitting state and update par->rotated to
+@@ -2528,11 +2665,13 @@ err_out:
+ 	vc->vc_font.height = old_height;
+ 	vc->vc_font.charcount = old_charcount;
+ 
++#ifndef CONFIG_FB_GLYPH_21BIT
+ 	/* Restore the hi_font state and screen buffer */
+ 	if (old_hi_font_mask && !vc->vc_hi_font_mask)
+ 		set_vc_hi_font(vc, true);
+ 	else if (!old_hi_font_mask && vc->vc_hi_font_mask)
+ 		set_vc_hi_font(vc, false);
++#endif
+ 
+ 	/*
+ 	 * Re-select the blitting type, which re-uploads the font map on
+@@ -2547,8 +2686,9 @@ err_out:
+ }
+ 
+ /*
+- *  User asked to set font; we are guaranteed that charcount does not exceed 512
+- *  but lets not assume that, since charcount of 512 is small for unicode support.
++ *  User asked to set font; we were once guaranteed that charcount did not
++ *  exceed 512 but that is no longer the case, since charcount of 512 is too
++ *  small for unicode support.
+  */
+ 
+ static int fbcon_set_font(struct vc_data *vc, const struct console_font *font,
+@@ -2561,10 +2701,18 @@ static int fbcon_set_font(struct vc_data
+ 	int i, ret;
+ 	font_data_t *new_data;
+ 
+-	/* Is there a reason why fbconsole couldn't handle any charcount >256?
+-	 * If not this check should be changed to charcount < 256 */
++#ifdef CONFIG_FB_GLYPH_21BIT
++	if (charcount < 256)
++		return -EINVAL;
++#else
++	/* There is no longer any reason why fbconsole can't handle
++	 * any charcount >256, when CONFIG_FB_GLYPH_21BIT is #defined.
++	 * Hence this check has been changed to charcount < 256
++	 * above.
++	 */
+ 	if (charcount != 256 && charcount != 512)
+ 		return -EINVAL;
++#endif
+ 
+ 	/* font bigger than screen resolution ? */
+ 	if (w > FBCON_SWAP(info->var.rotate, info->var.xres, info->var.yres) ||
+@@ -2665,19 +2813,23 @@ static void fbcon_set_palette(struct vc_
+ 
+ /* As we might be inside of softback, we may work with non-contiguous buffer,
+    that's why we have to use a separate routine. */
+-static void fbcon_invert_region(struct vc_data *vc, u16 * p, int cnt)
++static void fbcon_invert_region(struct vc_data *vc, u16 *p, int cnt)
+ {
++	u32 attr;
++
+ 	while (cnt--) {
+-		u16 a = scr_readw(p);
++		u32 a = scr_readg(p);
++
++		attr = a >> vc->vc_attr_shift_pos;
+ 		if (!vc->vc_can_do_color)
+-			a ^= 0x0800;
+-		else if (vc->vc_hi_font_mask == 0x100)
+-			a = ((a) & 0x11ff) | (((a) & 0xe000) >> 4) |
+-			    (((a) & 0x0e00) << 4);
++			attr ^= 0x08;
+ 		else
+-			a = ((a) & 0x88ff) | (((a) & 0x7000) >> 4) |
+-			    (((a) & 0x0700) << 4);
+-		scr_writew(a, p++);
++			attr = (attr & 0x88) |
++				((attr & 0x70) >> 4) |
++				((attr & 0x07) << 4);
++		a = (a & vc->vc_char_mask) |
++			(attr << vc->vc_attr_shift_pos);
++		scr_writeg_plusplus(a, p++);
+ 	}
+ }
+ 
+@@ -3382,6 +3534,23 @@ err:
+ 	return count;
+ }
+ 
++#ifdef CONFIG_FRAMEBUFFER_CONSOLE_TRUECOLOR
++/* Lets user space find out if it can use 24-bit colors. */
++static ssize_t truecolor_show(struct device *device,
++			      struct device_attribute *attr, char *buf)
++{
++	bool truecolor;
++
++	console_lock();
++	truecolor = vc_cons[fg_console].d && vc_cons[fg_console].d->vc_can_do_rgb;
++	console_unlock();
++
++	return sysfs_emit(buf, "%d\n", truecolor);
++}
++
++static DEVICE_ATTR_RO(truecolor);
++#endif
++
+ static DEVICE_ATTR_RW(cursor_blink);
+ static DEVICE_ATTR_RW(rotate);
+ static DEVICE_ATTR_WO(rotate_all);
+@@ -3390,6 +3559,9 @@ static struct attribute *fbcon_device_at
+ 	&dev_attr_cursor_blink.attr,
+ 	&dev_attr_rotate.attr,
+ 	&dev_attr_rotate_all.attr,
++#ifdef CONFIG_FRAMEBUFFER_CONSOLE_TRUECOLOR
++	&dev_attr_truecolor.attr,
++#endif
+ 	NULL
+ };
+ 
+--- a/drivers/video/fbdev/core/fbcon.h
++++ b/drivers/video/fbdev/core/fbcon.h
+@@ -113,12 +113,6 @@ struct fbcon_par {
+      *  Attribute Decoding
+      */
+ 
+-/* Color */
+-#define attr_fgcol(fgshift,s)    \
+-	(((s) >> (fgshift)) & 0x0f)
+-#define attr_bgcol(bgshift,s)    \
+-	(((s) >> (bgshift)) & 0x0f)
+-
+ /* Monochrome */
+ #define attr_bold(s) \
+ 	((s) & 0x200)
+@@ -225,10 +219,13 @@ static inline int real_y(struct fbcon_di
+ }
+ 
+ 
+-static inline int get_attribute(struct fb_info *info, u16 c)
++static inline int get_attribute(struct vc_data *vc, struct fb_info *info, u32 c)
+ {
+ 	int attribute = 0;
+ 
++	/* the attr_ macros are for an attribute in bits 8 to 15 */
++	c = ((c & vc->vc_attr_mask) >> vc->vc_attr_shift_pos) << 8;
++
+ 	if (fb_get_color_depth(&info->var, &info->fix) == 1) {
+ 		if (attr_underline(c))
+ 			attribute |= FBCON_ATTRIBUTE_UNDERLINE;
+--- a/drivers/video/fbdev/core/fbcon_ccw.c
++++ b/drivers/video/fbdev/core/fbcon_ccw.c
+@@ -138,7 +138,7 @@ static void ccw_putcs(struct vc_data *vc
+ 	u32 scan_align = info->pixmap.scan_align - 1;
+ 	u32 buf_align = info->pixmap.buf_align - 1;
+ 	u32 cnt, pitch, size;
+-	u32 attribute = get_attribute(info, scr_readw(s));
++	u32 attribute = get_attribute(vc, info, scr_readw(s));
+ 	u8 *dst, *buf = NULL;
+ 	u32 vyres = GETVYRES(par->p, info);
+ 
+@@ -238,7 +238,7 @@ static void ccw_cursor(struct vc_data *v
+ 	cursor.set = 0;
+ 
+  	c = scr_readw((u16 *) vc->vc_pos);
+-	attribute = get_attribute(info, c);
++	attribute = get_attribute(vc, info, c);
+ 	src = par->rotated.buf + ((c & charmask) * (w * vc->vc_font.width));
+ 
+ 	if (par->cursor_state.image.data != src ||
+--- a/drivers/video/fbdev/core/fbcon_cw.c
++++ b/drivers/video/fbdev/core/fbcon_cw.c
+@@ -123,7 +123,7 @@ static void cw_putcs(struct vc_data *vc,
+ 	u32 scan_align = info->pixmap.scan_align - 1;
+ 	u32 buf_align = info->pixmap.buf_align - 1;
+ 	u32 cnt, pitch, size;
+-	u32 attribute = get_attribute(info, scr_readw(s));
++	u32 attribute = get_attribute(vc, info, scr_readw(s));
+ 	u8 *dst, *buf = NULL;
+ 	u32 vxres = GETVXRES(par->p, info);
+ 
+@@ -221,7 +221,7 @@ static void cw_cursor(struct vc_data *vc
+ 	cursor.set = 0;
+ 
+  	c = scr_readw((u16 *) vc->vc_pos);
+-	attribute = get_attribute(info, c);
++	attribute = get_attribute(vc, info, c);
+ 	src = par->rotated.buf + ((c & charmask) * (w * vc->vc_font.width));
+ 
+ 	if (par->cursor_state.image.data != src ||
+--- a/drivers/video/fbdev/core/fbcon_ud.c
++++ b/drivers/video/fbdev/core/fbcon_ud.c
+@@ -159,7 +159,7 @@ static void ud_putcs(struct vc_data *vc,
+ 	u32 scan_align = info->pixmap.scan_align - 1;
+ 	u32 buf_align = info->pixmap.buf_align - 1;
+ 	u32 mod = vc->vc_font.width % 8, cnt, pitch, size;
+-	u32 attribute = get_attribute(info, scr_readw(s));
++	u32 attribute = get_attribute(vc, info, scr_readw(s));
+ 	u8 *dst, *buf = NULL;
+ 	u32 vyres = GETVYRES(par->p, info);
+ 	u32 vxres = GETVXRES(par->p, info);
+@@ -268,7 +268,7 @@ static void ud_cursor(struct vc_data *vc
+ 	cursor.set = 0;
+ 
+  	c = scr_readw((u16 *) vc->vc_pos);
+-	attribute = get_attribute(info, c);
++	attribute = get_attribute(vc, info, c);
+ 	src = par->rotated.buf + ((c & charmask) * (w * vc->vc_font.height));
+ 
+ 	if (par->cursor_state.image.data != src ||
+--- a/include/drm/drm_fb_helper.h
++++ b/include/drm/drm_fb_helper.h
+@@ -117,7 +117,7 @@ struct drm_fb_helper_funcs {
+  * @dev: DRM device
+  * @funcs: driver callbacks for fb helper
+  * @info: emulated fbdev device info struct
+- * @pseudo_palette: fake palette of 16 colors
++ * @pseudo_palette: fake palette of 16 colors, and room for fbcon's direct colors
+  * @damage_clip: clip rectangle used with deferred_io to accumulate damage to
+  *                the screen buffer
+  * @damage_lock: spinlock protecting @damage_clip
+@@ -148,7 +148,7 @@ struct drm_fb_helper {
+ 	struct drm_device *dev;
+ 	const struct drm_fb_helper_funcs *funcs;
+ 	struct fb_info *info;
+-	u32 pseudo_palette[17];
++	u32 pseudo_palette[FB_PSEUDO_PALETTE_SIZE];
+ 	struct drm_clip_rect damage_clip;
+ 	spinlock_t damage_lock;
+ 	struct work_struct damage_work;
+--- a/include/linux/console_struct.h
++++ b/include/linux/console_struct.h
+@@ -13,6 +13,7 @@
+ #ifndef _LINUX_CONSOLE_STRUCT_H
+ #define _LINUX_CONSOLE_STRUCT_H
+ 
++#include <linux/consolemap.h>
+ #include <linux/vt.h>
+ #include <linux/wait.h>
+ #include <linux/workqueue.h>
+@@ -29,11 +30,34 @@ enum vc_intensity {
+ 	VCI_MASK = 0x3,
+ };
+ 
++#ifdef CONFIG_FB_GLYPH_21BIT
++#define GLYPH_SZ 4		/* Size of glyph in bytes */
++#define GLYPH_HW 2		/* Size of glyph in u16s ("Half Words") */
++#else
++#define GLYPH_SZ 2
++#define GLYPH_HW 1
++#endif
++
++/* Colours in struct vc_rgb. 0 means: use the colour in the screen buffer. */
++#define VC_RGB_DIRECT		0x01000000	/* 0xRRGGBB in the low 24 bits */
++#define VC_RGB_INDEX		0x02000000	/* palette entry in the low 4 bits */
++
++/**
++ * struct vc_rgb -- colours of a cell beyond the 16 in the screen buffer
++ * @fg: foreground, see VC_RGB_*
++ * @bg: background, see VC_RGB_*
++ */
++struct vc_rgb {
++	u32 fg;
++	u32 bg;
++};
++
+ /**
+  * struct vc_state -- state of a VC
+  * @x: cursor's x-position
+  * @y: cursor's y-position
+  * @color: foreground & background colors
++ * @rgb: direct colors, they take precedence over @color
+  * @Gx_charset: what's G0/G1 slot set to (like GRAF_MAP, LAT1_MAP)
+  * @charset: what character set to use (0=G0 or 1=G1)
+  * @intensity: see enum vc_intensity for values
+@@ -46,6 +70,7 @@ struct vc_state {
+ 	unsigned int	x, y;
+ 
+ 	unsigned char	color;
++	struct vc_rgb	rgb;
+ 
+ 	unsigned char	Gx_charset[2];
+ 	unsigned int	charset		: 1;
+@@ -110,7 +135,7 @@ unsigned int vc_font_size(const struct v
+  * (vc_origin +            |                      |  \ EMPTY, to be filled by
+  *  vc_screenbuf_size)     |                      |  / vc_video_erase_char
+  *                         +----------------------+-'
+- *                         <---- 2 * vc_cols ----->
++ *                         <--- 2/4 * vc_cols ---->
+  *                         <---- vc_size_row ----->
+  *
+  * Note that every character in the console buffer is accompanied with an
+@@ -144,13 +169,16 @@ struct vc_data {
+ 	unsigned char	vc_halfcolor;		/* Color for half intensity mode */
+ 	/* cursor */
+ 	unsigned int	vc_cursor_type;
+-	unsigned short	vc_complement_mask;	/* [#] Xor mask for mouse pointer */
+-	unsigned short	vc_s_complement_mask;	/* Saved mouse pointer mask */
++	unsigned int	vc_complement_mask;	/* [#] Xor mask for mouse pointer */
++	unsigned int	vc_s_complement_mask;	/* Saved mouse pointer mask */
+ 	unsigned long	vc_pos;			/* Cursor address */
+ 	/* fonts */
+ 	unsigned short	vc_hi_font_mask;	/* [#] Attribute set for upper 256 chars of font or 0 if not supported */
+-	struct vc_font vc_font;			/* Current VC font set */
+-	unsigned short	vc_video_erase_char;	/* Background erase character */
++	unsigned int	vc_char_mask;		/* Character mask.  0x1fffff, 0x1ff, or 0xff. */
++	unsigned int	vc_attr_mask;		/* Attribute mask.  0xff000000, 0xfe00, 0xff00. */
++	unsigned int	vc_attr_shift_pos;	/* Position of 8-bit attributes: 24, 9, or 8. */
++	struct vc_font	vc_font;		/* Current VC font set */
++	unsigned int	vc_video_erase_char;	/* Background erase character */
+ 	/* VT terminal data */
+ 	unsigned int	vc_state;		/* Escape sequence parser state */
+ 	unsigned int	vc_npar,vc_par[NPAR];	/* Parameters of current escape sequence */
+@@ -171,6 +199,7 @@ struct vc_data {
+ 	unsigned int	vc_priv		: 3;
+ 	unsigned int	vc_need_wrap	: 1;
+ 	unsigned int	vc_can_do_color	: 1;
++	unsigned int	vc_can_do_rgb	: 1;	/* [#] Driver draws vc_rgb_cells */
+ 	unsigned int	vc_report_mouse : 2;
+ 	unsigned int	vc_bracketed_paste : 1;
+ 	unsigned char	vc_utf		: 1;	/* Unicode UTF-8 encoding */
+@@ -178,7 +207,7 @@ struct vc_data {
+ 		 int	vc_utf_char;
+ 	DECLARE_BITMAP(vc_tab_stop, VC_TABSTOPS_COUNT);	/* Tab stops. 256 columns. */
+ 	unsigned char   vc_palette[16*3];       /* Colour palette for VGA+ */
+-	unsigned short * vc_translate;
++	u1632		*vc_translate;
+ 	unsigned int	vc_bell_pitch;		/* Console bell pitch */
+ 	unsigned int	vc_bell_duration;	/* Console bell duration */
+ 	unsigned short	vc_cur_blink_ms;	/* Cursor blink duration */
+@@ -190,6 +219,12 @@ struct vc_data {
+ 	u32		**vc_saved_uni_lines;
+ 	unsigned int	vc_saved_cols;
+ 	unsigned int	vc_saved_rows;
++	/* direct colors, see linux/vt_rgb.h */
++	struct vc_rgb	*vc_rgb_cells;		/* one per cell of vc_screenbuf */
++	unsigned int	vc_rgb_count;		/* size of vc_rgb_cells */
++	struct vc_rgb	vc_rgb_attr;		/* belongs to vc_attr */
++	struct vc_rgb	vc_rgb_erase_attr;	/* belongs to vc_video_erase_char */
++	struct vc_rgb	*vc_saved_rgb_cells;
+ 	/* additional information is in vt_kern.h */
+ };
+ 
+@@ -217,10 +252,37 @@ extern void vc_SAK(struct work_struct *w
+ #define CUR_SW				0x000010
+ #define CUR_ALWAYS_BG			0x000020
+ #define CUR_INVERT_FG_BG		0x000040
++
++#ifdef CONFIG_FB_GLYPH_21BIT
++#define CUR_FG (0x07 << vc->vc_attr_shift_pos)
++#define CUR_BG (0x70 << vc->vc_attr_shift_pos)
++#define CUR_TYPE_CHANGE			0x00ff00
++#define CUR_CHANGE(c) (((c) & CUR_TYPE_CHANGE) << (vc->vc_attr_shift_pos - 8))
++#define CUR_SET(c) ((((c) >> 16) & 0xff) << vc->vc_attr_shift_pos)
++#else
+ #define CUR_FG				0x000700
+ #define CUR_BG				0x007000
+ #define CUR_CHANGE(c)		 ((c) & 0x00ff00)
+ #define CUR_SET(c)		(((c) & 0xff0000) >> 8)
++#endif
++
++/*
++ * Set the layout of a cell. Without 21-bit glyphs it follows from vc_hi_font_mask, the 9th bit of the glyph number:
++ * 0x100 in fbcon (the attribute is in bits 9 to 15), 0x800 in vgacon (in place of an attribute bit), 0 with 256 glyphs.
++ */
++static inline void vc_set_cell_layout(struct vc_data *vc)
++{
++#ifdef CONFIG_FB_GLYPH_21BIT
++	vc->vc_hi_font_mask = 0;
++	vc->vc_char_mask = 0x1fffff;
++	vc->vc_attr_mask = 0xff000000;
++	vc->vc_attr_shift_pos = 24;
++#else
++	vc->vc_char_mask = vc->vc_hi_font_mask | 0xff;
++	vc->vc_attr_mask = 0xff00 & ~vc->vc_hi_font_mask;
++	vc->vc_attr_shift_pos = vc->vc_hi_font_mask == 0x100 ? 9 : 8;
++#endif
++}
+ 
+ bool con_is_visible(const struct vc_data *vc);
+ 
+--- a/include/linux/consolemap.h
++++ b/include/linux/consolemap.h
+@@ -19,11 +19,21 @@ enum translation_map {
+ 
+ #include <linux/types.h>
+ 
++#ifdef CONFIG_FB_GLYPH_21BIT
++#define u1632 u32
++#else
++#define u1632 u16
++#endif
++
+ struct vc_data;
+ 
++extern u8 dfont_unicount[];	/* Defined in consolemap_deftbl.c */
++extern u16 dfont_unitable[];	/* Ditto */
++
+ #ifdef CONFIG_CONSOLE_TRANSLATIONS
+-u16 inverse_translate(const struct vc_data *conp, u16 glyph, bool use_unicode);
+-unsigned short *set_translate(enum translation_map m, struct vc_data *vc);
++u1632 inverse_translate(const struct vc_data *conp, u1632 glyph,
++			bool use_unicode);
++u1632 *set_translate(enum translation_map m, struct vc_data *vc);
+ int conv_uni_to_pc(struct vc_data *conp, long ucs);
+ u32 conv_8bit_to_uni(unsigned char c);
+ int conv_uni_to_8bit(u32 uni);
+@@ -32,13 +42,13 @@ unsigned int ucs_get_width(uint32_t cp);
+ u32 ucs_recompose(u32 base, u32 mark);
+ u32 ucs_get_fallback(u32 cp);
+ #else
+-static inline u16 inverse_translate(const struct vc_data *conp, u16 glyph,
++static inline u1632 inverse_translate(const struct vc_data *conp, u1632 glyph,
+ 		bool use_unicode)
+ {
+ 	return glyph;
+ }
+ 
+-static inline unsigned short *set_translate(enum translation_map m,
++static inline u1632 *set_translate(enum translation_map m,
+ 		struct vc_data *vc)
+ {
+ 	return NULL;
+--- a/include/linux/fb.h
++++ b/include/linux/fb.h
+@@ -439,6 +439,16 @@ struct fb_tile_ops {
+  * back. Instead dma-buf based buffer sharing should be used.
+  */
+ #define FBINFO_HIDE_SMEM_START  0x200000
++/*
++ * pseudo_palette has room for FB_PSEUDO_PALETTE_SIZE entries. fbcon puts direct
++ * colors in the ones from FB_PSEUDO_PALETTE_FG on, right before it draws with
++ * them. Color maps must not reach these entries.
++ */
++#define FBINFO_DIRECT_PALETTE	0x400000
++
++#define FB_PSEUDO_PALETTE_FG	17
++#define FB_PSEUDO_PALETTE_BG	18
++#define FB_PSEUDO_PALETTE_SIZE	19
+ 
+ 
+ struct fb_info {
+--- a/include/linux/selection.h
++++ b/include/linux/selection.h
+@@ -33,7 +33,7 @@ extern unsigned char default_grn[];
+ extern unsigned char default_blu[];
+ 
+ unsigned short *screen_pos(const struct vc_data *vc, int w_offset, bool viewed);
+-u16 screen_glyph(const struct vc_data *vc, int offset);
++u32 screen_glyph(const struct vc_data *vc, int offset);
+ u32 screen_glyph_unicode(const struct vc_data *vc, int offset);
+ void complement_pos(struct vc_data *vc, int offset);
+ void invert_screen(struct vc_data *vc, int offset, int count, bool viewed);
+@@ -41,8 +41,8 @@ void invert_screen(struct vc_data *vc, i
+ void getconsxy(const struct vc_data *vc, unsigned char xy[static 2]);
+ void putconsxy(struct vc_data *vc, unsigned char xy[static const 2]);
+ 
+-u16 vcs_scr_readw(const struct vc_data *vc, const u16 *org);
+-void vcs_scr_writew(struct vc_data *vc, u16 val, u16 *org);
++u32 vcs_scr_readw(const struct vc_data *vc, const u16 *org);
++void vcs_scr_writew(struct vc_data *vc, u32 val, u16 *org);
+ void vcs_scr_updated(struct vc_data *vc);
+ 
+ int vc_uniscr_check(struct vc_data *vc);
+--- a/include/linux/vt_buffer.h
++++ b/include/linux/vt_buffer.h
+@@ -25,6 +25,32 @@
+ #define scr_readw(addr) (*(addr))
+ #endif
+ 
++#ifdef CONFIG_FB_GLYPH_21BIT
++#define scr_writeg(val, addr)			\
++	(*((u32 *)(addr)) = (val))
++#define scr_readg(addr)				\
++	(*((u32 *)(addr)))
++/* The following two macros must be invoked with ADDR being a post-increment
++ * of a u16 *variable.  The pointer will be correctly incremented by 4 bytes.
++ */
++#define scr_writeg_plusplus(val, addr)		\
++	do {					\
++		*((u32 *)(addr)) = (val);	\
++		(addr);				\
++	} while (0)
++#define scr_readg_plusplus(addr)		\
++	(*(u32 *)((addr), ((addr) - 1)))
++#else
++#define scr_writeg(val, addr) scr_writew(val, addr)
++#define scr_readg(addr) scr_readw(addr)
++
++/* The following two macros must be invoked with ADDR being a post-increment
++ * of a u16 *variable.  The pointer will be correctly incremented by 2 bytes.
++ */
++#define scr_writeg_plusplus(val, addr) scr_writew(val, addr)
++#define scr_readg_plusplus(addr) scr_readw(addr)
++#endif
++
+ #ifndef VT_BUF_HAVE_MEMSETW
+ static inline void scr_memsetw(u16 *s, u16 c, unsigned int count)
+ {
+@@ -46,4 +72,17 @@ static inline void scr_memmovew(u16 *d,
+ }
+ #endif
+ 
++static inline void scr_memsetl(u16 *s, u32 c, unsigned int count)
++{
++	count /= 4;
++	memset32((u32 *)s, c, count);
++}
++
++#ifdef CONFIG_FB_GLYPH_21BIT
++#define scr_memset_worl(s, c, count)		\
++	scr_memsetl((s), (c), (count))
++#else
++#define scr_memset_worl(s, c, count)		\
++	scr_memsetw((s), (c), (count))
++#endif
+ #endif
+--- a/include/linux/vt_kern.h
++++ b/include/linux/vt_kern.h
+@@ -52,18 +52,25 @@ static inline int vc_resize(struct vc_da
+ struct tty_struct;
+ int tioclinux(struct tty_struct *tty, unsigned long arg);
+ 
++#ifdef CONFIG_FB_GLYPH_21BIT
++#define unipair8_21 unipair21
++#else
++#define unipair8_21 unipair
++#endif
++
+ #ifdef CONFIG_CONSOLE_TRANSLATIONS
+ /* consolemap.c */
+ 
+ struct unipair;
++struct unipair21;
+ 
+ int con_set_trans_old(unsigned char __user * table);
+ int con_get_trans_old(unsigned char __user * table);
+ int con_set_trans_new(unsigned short __user * table);
+ int con_get_trans_new(unsigned short __user * table);
+ int con_clear_unimap(struct vc_data *vc);
+-int con_set_unimap(struct vc_data *vc, ushort ct, struct unipair __user *list);
+-int con_get_unimap(struct vc_data *vc, ushort ct, ushort __user *uct, struct unipair __user *list);
++int con_set_unimap(struct vc_data *vc, u32 ct, struct unipair8_21 *list);
++int con_get_unimap(struct vc_data *vc, u32 ct, u1632 *uct, struct unipair8_21 *list);
+ int con_set_default_unimap(struct vc_data *vc);
+ void con_free_unimap(struct vc_data *vc);
+ int con_copy_unimap(struct vc_data *dst_vc, struct vc_data *src_vc);
+@@ -90,13 +97,13 @@ static inline int con_clear_unimap(struc
+ 	return 0;
+ }
+ static inline
+-int con_set_unimap(struct vc_data *vc, ushort ct, struct unipair __user *list)
++int con_set_unimap(struct vc_data *vc, u32 ct, struct unipair8_21 *list)
+ {
+ 	return 0;
+ }
+ static inline
+-int con_get_unimap(struct vc_data *vc, ushort ct, ushort __user *uct,
+-		   struct unipair __user *list)
++int con_get_unimap(struct vc_data *vc, u32 ct, u1632 *uct,
++		   struct unipair8_21 *list)
+ {
+ 	return -EINVAL;
+ }
+--- a/include/linux/vt_rgb.h
++++ b/include/linux/vt_rgb.h
+@@ -0,0 +1,98 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Direct colours for virtual console cells.
++ *
++ * The cells in vc_screenbuf have room for 16 colours only. When a console uses
++ * more than that, struct vc_data::vc_rgb_cells holds one struct vc_rgb for each
++ * cell of vc_screenbuf, in the same order. The cell itself keeps the closest
++ * of the 16 colours, for everything that doesn't know about direct colours.
++ *
++ * The array is allocated when a console first uses such a colour. Without the
++ * array (or without CONFIG_FRAMEBUFFER_CONSOLE_TRUECOLOR) vc_rgb_cell() is NULL
++ * and all functions here do nothing.
++ *
++ * Everything is protected by the console lock.
++ */
++#ifndef _LINUX_VT_RGB_H
++#define _LINUX_VT_RGB_H
++
++#include <linux/console_struct.h>
++#include <linux/minmax.h>
++#include <linux/string.h>
++
++/* Returns the colours belonging to screen buffer position @p, or NULL. */
++static inline struct vc_rgb *vc_rgb_cell(const struct vc_data *vc, const u16 *p)
++{
++	unsigned long offset = (unsigned long)p - vc->vc_origin;
++
++	if (!IS_ENABLED(CONFIG_FRAMEBUFFER_CONSOLE_TRUECOLOR) ||
++	    likely(!vc->vc_rgb_cells))
++		return NULL;
++
++	/* also catches p < vc_origin */
++	if (offset / GLYPH_SZ >= vc->vc_rgb_count)
++		return NULL;
++
++	return &vc->vc_rgb_cells[offset / GLYPH_SZ];
++}
++
++/* Number of cells from @cell to the end of the array, but at most @count. */
++static inline unsigned int vc_rgb_clamp(const struct vc_data *vc,
++					const struct vc_rgb *cell,
++					unsigned int count)
++{
++	return min_t(size_t, count,
++		     vc->vc_rgb_count - (cell - vc->vc_rgb_cells));
++}
++
++static inline bool vc_rgb_equal(const struct vc_rgb *a, const struct vc_rgb *b)
++{
++	return a->fg == b->fg && a->bg == b->bg;
++}
++
++/* Do two cells have the same direct colours? */
++static inline bool vc_rgb_same(const struct vc_data *vc, const u16 *a,
++			       const u16 *b)
++{
++	const struct vc_rgb *ca = vc_rgb_cell(vc, a);
++	const struct vc_rgb *cb = vc_rgb_cell(vc, b);
++
++	return !ca || !cb || vc_rgb_equal(ca, cb);
++}
++
++/* Counterpart of scr_memmovew(), but @count is in cells. */
++static inline void vc_rgb_move(struct vc_data *vc, const u16 *dst,
++			       const u16 *src, unsigned int count)
++{
++	struct vc_rgb *d = vc_rgb_cell(vc, dst);
++	const struct vc_rgb *s = vc_rgb_cell(vc, src);
++
++	if (d && s) {
++		count = vc_rgb_clamp(vc, d, count);
++		count = vc_rgb_clamp(vc, s, count);
++		memmove(d, s, count * sizeof(*d));
++	}
++}
++
++/* Give @count cells the colours of an erased cell. */
++static inline void vc_rgb_erase(struct vc_data *vc, const u16 *p,
++				unsigned int count)
++{
++	struct vc_rgb *cell = vc_rgb_cell(vc, p);
++
++	if (cell) {
++		count = vc_rgb_clamp(vc, cell, count);
++		while (count--)
++			*cell++ = vc->vc_rgb_erase_attr;
++	}
++}
++
++/* Make all cells use the 16 colours in the screen buffer again. */
++static inline void vc_rgb_forget(struct vc_data *vc)
++{
++	if (IS_ENABLED(CONFIG_FRAMEBUFFER_CONSOLE_TRUECOLOR) && vc->vc_rgb_cells)
++		memset(vc->vc_rgb_cells, 0,
++		       array_size(vc->vc_rgb_count, sizeof(*vc->vc_rgb_cells)));
++}
++
++#endif /* _LINUX_VT_RGB_H */
+--- a/include/uapi/linux/kd.h
++++ b/include/uapi/linux/kd.h
+@@ -56,7 +56,7 @@ typedef char scrnmap_t;
+ #define GIO_SCRNMAP	0x4B40	/* get screen mapping from kernel */
+ #define PIO_SCRNMAP	0x4B41	/* put screen mapping table in kernel */
+ #define GIO_UNISCRNMAP  0x4B69	/* get full Unicode screen mapping */
+-#define PIO_UNISCRNMAP  0x4B6A  /* set full Unicode screen mapping */
++#define PIO_UNISCRNMAP  0x4B6A	/* set full Unicode screen mapping */
+ 
+ #define GIO_UNIMAP	0x4B66	/* get unicode-to-font mapping from kernel */
+ struct unipair {
+@@ -67,8 +67,19 @@ struct unimapdesc {
+ 	unsigned short entry_ct;
+ 	struct unipair __user *entries;
+ };
++struct unipair21 {
++	unsigned int unicode;
++	unsigned int fontpos;
++};
++struct unimapdesc21 {
++	unsigned int entry_ct;
++	struct unipair21 __user *entries;
++};
+ #define PIO_UNIMAP	0x4B67	/* put unicode-to-font mapping in kernel */
+ #define PIO_UNIMAPCLR	0x4B68	/* clear table, possibly advise hash algorithm */
++#define GIO_UNIMAP21	0x4B6E	/* get 21-bit unicode-to-font mapping from kernel */
++#define PIO_UNIMAP21	0x4B6F	/* put 21-bit unicode-to-font mapping to kernel */
++
+ struct unimapinit {
+ 	unsigned short advised_hashsize;  /* 0 if no opinion */
+ 	unsigned short advised_hashstep;  /* 0 if no opinion */
+@@ -185,6 +196,6 @@ struct console_font {
+ 
+ /* note: 0x4B00-0x4B4E all have had a value at some time;
+    don't reuse for the time being */
+-/* note: 0x4B60-0x4B6D, 0x4B70-0x4B72 used above */
++/* note: 0x4B60-0x4B6F, 0x4B70-0x4B72 used above */
+ 
+ #endif /* _UAPI_LINUX_KD_H */
+--- a/lib/fonts/fonts.c
++++ b/lib/fonts/fonts.c
+@@ -49,7 +49,7 @@ static bool font_data_is_internal(font_d
+ 
+ static void font_data_free(font_data_t *fd)
+ {
+-	kfree(to_font_data_struct(fd));
++	kvfree(to_font_data_struct(fd));
+ }
+ 
+ /**
+@@ -90,7 +90,7 @@ font_data_t *font_data_import(const stru
+ 	if (check_add_overflow(sizeof(*font_data), size, &alloc_size))
+ 		return ERR_PTR(-EINVAL);
+ 
+-	font_data = kmalloc(alloc_size, GFP_USER);
++	font_data = kvmalloc(alloc_size, GFP_USER);
+ 	if (!font_data)
+ 		return ERR_PTR(-ENOMEM);
+ 	memset(font_data->extra, 0, sizeof(font_data->extra));

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """VM tests. Usage: run.py [group...]; groups run in parallel. Screenshots of failures go to work/shots."""
-import hashlib, os, random, sys, time, traceback
+import hashlib, os, random, struct, sys, time, traceback
 from concurrent.futures import ProcessPoolExecutor
 from PIL import Image, ImageChops
-from vm import VM, WORK, psf512
+from vm import VM, WORK, CELL, KSET, psf512
 from model import Term, Font, pal, vga
 SHOTS=os.path.join(WORK,"shots"); os.makedirs(SHOTS,exist_ok=True)
 HIDE="\x1b[?25l"; CLR="\x1bc"+HIDE
@@ -51,13 +51,18 @@ def streams():
         for _ in range(300): t.op(rnd,basic=i%2==0)
         out.append("".join(t.out))
     return out
+def cells16(d,big):
+    """vcsa with 32-bit cells, as a kernel with 16-bit cells has it."""
+    n=(len(d)-4)//4
+    if n!=d[0]*d[1]: return d
+    return d[:4]+struct.pack(f"<{n}H",*(((c>>24)<<(9 if big else 8)|c&0x1fffff)&0xffff for c in struct.unpack_from(f"<{n}I",d,4)))
 def hashes(kernel,append=""):
     """Everything a kernel shows for the same input, with both fonts, and what vcsa reads."""
     vm=VM(kernel,append); out=[]
     for big in (0,1):
         setup(vm,big)
         for s in streams():
-            vm.write(1,CLR+"\x1b[r"+s); im=vm.shot(); out.append(hashlib.md5(im.tobytes()).hexdigest()); out.append(hashlib.md5(vm.get("/dev/vcsa1")).hexdigest())
+            vm.write(1,CLR+"\x1b[r"+s); im=vm.shot(); out.append(hashlib.md5(im.tobytes()).hexdigest()); out.append(hashlib.md5(cells16(vm.get("/dev/vcsa1"),big)).hexdigest())
     return vm,out
 def regress_base(): return hashes("base")
 def regress_off(): return hashes("off")
@@ -98,14 +103,14 @@ def targeted(big):
     vm.write(1,"\x1b[?0c")
     # vcsa: a write makes the cell use 16 colours, others stay; reading doesn't change anything
     vm.write(1,base); d=vm.get("/dev/vcsa1"); same(T+"vcsa-read",vm.shot(),im0); check(T+"vcsa-size",d[0]==r and d[1]==c)
-    vm.put("/dev/vcsa1",b"A\x17",4); vm.redraw(); im=vm.shot()
+    vm.put("/dev/vcsa1",b"A\x17" if CELL==2 else b"A\0\0\x17",4); vm.redraw(); im=vm.shot()
     check(T+"vcsa-write",px(im,f,0,0)<={pal(i) for i in range(16)},str(px(im,f,0,0))); ck("vcsa-write",im,1,0,[F1,B1])
     # a character alone keeps the colours, also below a software cursor; the 16-colour value is right with bold
     for cur in (HIDE,"\x1b[1;1H\x1b[?17;0;64c\x1b[?25h"):
         vm.write(1,base+cur); vm.put("/dev/vcs1",b"M"); vm.write(1,"\x1b[1;5H"+HIDE+"\x1b[?0c"); im=vm.shot(); ck("vcs-char",im,0,0,[F1,B1]); check(T+"vcs-char-new",im.crop((0,0,f.w,f.h)).tobytes()!=im0.crop((0,0,f.w,f.h)).tobytes())
     if not big:
         vm.write(1,CLR+"\x1b[1;97mA\x1b[0;97;1mA\x1b[0;97mA\x1b[0;1;38;2;255;255;255mA\x1b[0;38;2;40;40;90;1mA\x1b[0m"); d=vm.get("/dev/vcsa1")
-        check(T+"vcsa-bold",[d[5+2*i]&15 for i in range(5)]==[15,15,15,15,1],str([d[5+2*i] for i in range(5)]))
+        check(T+"vcsa-bold",[d[3+CELL+CELL*i]&15 for i in range(5)]==[15,15,15,15,1],str([d[3+CELL+CELL*i] for i in range(5)]))
     # resize smaller and back: what is still there keeps its colours, new cells are blank
     vm.write(1,base+"\x1b[5;1H")
     vm.cmd("resize",1,r//2,c//2); vm.write(1,HIDE); im=vm.shot(); ck("shrink",im,0,0,[F1,B1]); ck("shrink",im,1,1,[F2,B2])
@@ -216,7 +221,8 @@ def run(name):
     if vm: pr,log=vm.close(); open(f"{WORK}/log-{name}.txt","w").write(log)
     return name,res,list(fails),pr[:6],time.time()-t
 if __name__=="__main__":
-    names=sys.argv[1:] or list(GROUPS); names=[g for n in names for g in {**GROUPS,**SPEED} if g==n or g.startswith(n)]; bad=0; res={}
+    # with 32-bit cells there is no rotation; the themes don't depend on the cells
+    names=sys.argv[1:] or [g for g in GROUPS if not KSET or not g.startswith("theme") and (g!="rotate" or CELL==2)]; names=[g for n in names for g in {**GROUPS,**SPEED} if g==n or g.startswith(n)]; bad=0; res={}
     # speed is measured one VM at a time
     with ProcessPoolExecutor(1 if any(n.startswith("speed") for n in names) else 6) as ex:
         for name,r,f,pr,dt in ex.map(run,names):

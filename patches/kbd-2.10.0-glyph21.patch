@@ -1,0 +1,719 @@
+Fonts with more than 512 glyphs and Unicode maps beyond U+FFFF for setfont, for kbd 2.10.0. Needs a kernel with
+CONFIG_FB_GLYPH_21BIT; on others setfont works as before.
+License: GPL-2.0-or-later, like kbd.
+
+By Alan Mackenzie, from the cover letter of "vt: Enlarge the framebuffer glyph size from 16 to 32 bits", 2026-08-27:
+https://ratatoskr.run/lkml/2026/08/17471304/t
+Alan Mackenzie has not reviewed this version. Please don't report its bugs to them or to the kbd developers.
+Changed here on 2026-12-31 (by Verity-ArdentSynapse, with Claude): ported to 2.10.0, and
+- Maps with more than 65535 entries use the new ioctl too. Their size was cut off to 16 bits.
+- No error message for fonts that aren't in PSF format.
+- Saving (-o, -O, -ou for maps within U+FFFF) works with big fonts; the font service of OpenRC needs it.
+- Definitions of the new ioctls for kernel headers that lack them.
+- showconsolefont: only the change that fonts with more than 512 glyphs aren't shown, and spaces that also work
+  with 21-bit glyphs. psfxtable: without the check for big fonts, it can handle them.
+
+--- a/src/clrunimap.c
++++ b/src/clrunimap.c
+@@ -79,7 +79,7 @@ int main(int argc, char *argv[])
+ 
+ 	ret = EXIT_SUCCESS;
+ 
+-	if (kfont_put_unicodemap(ctx, fd, NULL, NULL) < 0)
++	if (kfont_put_unicodemap(ctx, fd, NULL, 0, NULL, NULL) < 0)
+ 		ret = EXIT_FAILURE;
+ 
+ 	kfont_free(ctx);
+--- a/src/include/kbd/kfont.h
++++ b/src/include/kbd/kfont.h
+@@ -214,12 +214,27 @@ int kfont_put_uniscrnmap(struct kfont_co
+ 
+ #include <linux/kd.h>
+ 
++#ifndef PIO_UNIMAP21 /* kernel headers without 21-bit glyphs */
++#define GIO_UNIMAP21 0x4B6E
++#define PIO_UNIMAP21 0x4B6F
++struct unipair21 {
++	unsigned int unicode;
++	unsigned int fontpos;
++};
++struct unimapdesc21 {
++	unsigned int entry_ct;
++	struct unipair21 *entries;
++};
++#endif
++
+ int kfont_get_unicodemap(struct kfont_context *ctx, int consolefd,
+ 		struct unimapdesc *ud)
+ 	KBD_ATTR_NONNULL(1, 3);
+ 
+ int kfont_put_unicodemap(struct kfont_context *ctx, int consolefd,
+-		struct unimapinit *ui, struct unimapdesc *ud)
++			 struct unimapinit *ui,
++			 int bit21,
++			 struct unimapdesc *ud, struct unimapdesc21 *ud21)
+ 	KBD_ATTR_NONNULL(1);
+ 
+ /* setfont.c */
+@@ -277,7 +292,8 @@ int kfont_read_psffont(struct kfont_cont
+ 		unsigned char **fontbufp, unsigned int *fontszp,
+ 		unsigned int *fontwidthp, unsigned int *fontheightp,
+ 		unsigned int *fontlenp, unsigned int fontpos0,
+-		struct unicode_list **uclistheadsp)
++		       struct unicode_list **uclistheadsp,
++		       int *bit21)
+ 	KBD_ATTR_NONNULL(1);
+ 
+ int kfont_write_psffont(struct kfont_context *ctx,
+--- a/src/libkbdfile/kbdfile.c
++++ b/src/libkbdfile/kbdfile.c
+@@ -339,7 +339,8 @@ static int
+ findfile_in_dir(const char *fnam, const char *dir, const int recdepth, const char *const *suf, struct kbdfile *fp)
+ {
+ 	char errbuf[200];
+-	char *ff, *fdir, *path;
++	const char *ff;
++	char *fdir, *path;
+ 	int rc = 1, secondpass = 0;
+ 	size_t dir_len;
+ 
+--- a/src/libkfont/kdmapop.c
++++ b/src/libkfont/kdmapop.c
+@@ -179,7 +179,9 @@ kfont_get_unicodemap(struct kfont_contex
+ }
+ 
+ int
+-kfont_put_unicodemap(struct kfont_context *ctx, int fd, struct unimapinit *ui, struct unimapdesc *ud)
++kfont_put_unicodemap(struct kfont_context *ctx, int fd, struct unimapinit *ui,
++		     int bit21,
++		     struct unimapdesc *ud, struct unimapdesc21 *ud21)
+ {
+ 	struct unimapinit advice;
+ 
+@@ -202,10 +204,20 @@ again:
+ 			KFONT_ERR(ctx, "ioctl(PIO_UNIMAPCLR): %m");
+ 		return -1;
+ 	}
+-	if (ud == NULL)
++	if ((bit21 && !ud21) ||
++	    (!bit21 && !ud))
+ 		return 0;
+ 
+-	if (kfont_ioctl(ctx, fd, PIO_UNIMAP, ud)) {
++	if (bit21) {
++		if (kfont_ioctl(ctx, fd, PIO_UNIMAP21, ud21)) {
++			if (errno == ENOMEM && advice.advised_hashlevel < 100) {
++				advice.advised_hashlevel++;
++				goto again;
++			}
++			KFONT_ERR(ctx, "ioctl(PIO_UNIMAP21): %m");
++			return -1;
++		}
++	} else if (kfont_ioctl(ctx, fd, PIO_UNIMAP, ud)) {
+ 		if (errno == ENOMEM && advice.advised_hashlevel < 100) {
+ 			advice.advised_hashlevel++;
+ 			goto again;
+--- a/src/libkfont/loadunimap.c
++++ b/src/libkfont/loadunimap.c
+@@ -281,7 +281,8 @@ kfont_load_unicodemap(struct kfont_conte
+ 	} else {
+ 		descr.entry_ct = listct;
+ 		descr.entries  = list;
+-		if ((ret = kfont_put_unicodemap(ctx, fd, NULL, &descr)) < 0)
++		if ((ret = kfont_put_unicodemap(ctx, fd, NULL, 0, &descr,
++						NULL)) < 0)
+ 			goto err;
+ 		listct = 0;
+ 	}
+@@ -331,16 +332,54 @@ end:
+ 	return ret;
+ }
+ 
++/* The map with 32-bit entries, also from a kernel that has only the old ioctl. */
++static int
++getunicodemap21(struct kfont_context *ctx, int fd, struct unimapdesc21 *ud21)
++{
++	struct unimapdesc ud = { 0 };
++	unsigned int i;
++	int ret;
++
++	ud21->entry_ct = 0;
++	ud21->entries = NULL;
++	if (!ioctl(fd, GIO_UNIMAP21, ud21))
++		return 0; /* empty */
++	if (errno == ENOMEM && ud21->entry_ct) {
++		ud21->entries = calloc(ud21->entry_ct, sizeof(*ud21->entries));
++		if (ud21->entries && !ioctl(fd, GIO_UNIMAP21, ud21))
++			return 0;
++		KFONT_ERR(ctx, "ioctl(GIO_UNIMAP21): %m");
++		free(ud21->entries);
++		return -EX_OSERR;
++	}
++
++	if ((ret = getunicodemap(ctx, fd, &ud)) < 0)
++		return ret;
++	ud21->entries = calloc(ud.entry_ct ? ud.entry_ct : 1U, sizeof(*ud21->entries));
++	if (!ud21->entries) {
++		KFONT_ERR(ctx, "malloc: %m");
++		free(ud.entries);
++		return -EX_OSERR;
++	}
++	ud21->entry_ct = ud.entry_ct;
++	for (i = 0; i < ud.entry_ct; i++) {
++		ud21->entries[i].unicode = ud.entries[i].unicode;
++		ud21->entries[i].fontpos = ud.entries[i].fontpos;
++	}
++	free(ud.entries);
++	return 0;
++}
++
+ int
+ appendunicodemap(struct kfont_context *ctx, int fd, FILE *fp,
+ 		unsigned int fontsize, int utf8)
+ {
+-	struct unimapdesc unimap_descr = { 0 };
+-	struct unipair *unilist;
+-	unsigned int i;
+-	int j, ret;
++	struct unimapdesc21 unimap_descr = { 0 };
++	struct unipair21 *unilist;
++	unsigned int i, j;
++	int ret;
+ 
+-	if ((ret = getunicodemap(ctx, fd, &unimap_descr)) < 0)
++	if ((ret = getunicodemap21(ctx, fd, &unimap_descr)) < 0)
+ 		return ret;
+ 
+ 	unilist = unimap_descr.entries;
+@@ -363,12 +402,12 @@ appendunicodemap(struct kfont_context *c
+ 				if (ctx->verbose > 1)
+ 					printf("%04x ", unilist[j].unicode);
+ 				if ((ret = appendunicode(ctx,fp, unilist[j].unicode, utf8)) < 0)
+-					return ret;
++					goto end;
+ 			}
+ 		}
+ 
+ 		if ((ret = appendseparator(ctx, fp, 0, utf8)) < 0)
+-			return ret;
++			goto end;
+ 	}
+ 
+ 	if (ctx->verbose > 1)
+@@ -376,5 +415,8 @@ appendunicodemap(struct kfont_context *c
+ 
+ 	KFONT_INFO(ctx, _("Appended Unicode map"));
+ 
+-	return 0;
++	ret = 0;
++end:
++	free(unilist);
++	return ret;
+ }
+--- a/src/libkfont/psffontop.c
++++ b/src/libkfont/psffontop.c
+@@ -147,7 +147,7 @@ read_fontfile(struct kfont_context *ctx,
+ {
+ 	unsigned char *buf = NULL;
+ 	unsigned int buflth = 0;
+-	unsigned int chunksz = MAXFONTSIZE / 4; /* random */
++	unsigned int chunksz = MAXFONTSIZE / 4; /* 1 MB; random */
+ 	int ret = 0;
+ 	size_t n = 0;
+ 
+@@ -174,12 +174,6 @@ read_fontfile(struct kfont_context *ctx,
+ 			ret = -EX_DATAERR;
+ 			goto end;
+ 		}
+-
+-		if (n > MAXFONTSIZE) {
+-			KFONT_ERR(ctx, _("Font is too big"));
+-			ret = -EX_DATAERR;
+-			goto end;
+-		}
+ 	}
+ 
+ 	*inputbuf = buf;
+@@ -197,12 +191,14 @@ kfont_read_psffont(struct kfont_context
+ 		unsigned char **fontbufp, unsigned int *fontszp,
+ 		unsigned int *fontwidthp, unsigned int *fontheightp,
+ 		unsigned int *fontlenp, unsigned int fontpos0,
+-		struct unicode_list **uclistheadsp)
++		   struct unicode_list **uclistheadsp,
++		   int *bit21)
+ {
+ 	unsigned char *inputbuf;
+ 	unsigned int inputlth;
+ 	int ret;
+ 
++	*bit21 = 0;
+ 	/*
+ 	 * We used to look at the length of the input file
+ 	 * with stat(); now that we accept compressed files,
+@@ -225,7 +221,8 @@ kfont_read_psffont(struct kfont_context
+ 		inputlth = *allszp;
+ 	}
+ 
+-	unsigned int fontlen, fontwidth, fontheight, charsize, hastable, ftoffset;
++	unsigned int fontlen, fontwidth, fontheight, charsize, hastable,
++		ftoffset;
+ 	int utf8;
+ 
+ 	if (inputlth >= sizeof(struct psf1_header) && PSF1_MAGIC_OK(inputbuf)) {
+@@ -317,11 +314,29 @@ kfont_read_psffont(struct kfont_context
+ 		inptr  = inputbuf + ftoffset + fontlen * charsize;
+ 		endptr = inputbuf + inputlth;
+ 
++		if (fontlen > 0xffff)
++			*bit21 = 1;
+ 		for (i = 0; i < fontlen; i++) {
+ 			ret = get_uni_entry(ctx, &inptr, &endptr,
+ 					&(*uclistheadsp)[fontpos0 + i], utf8);
+ 			if (ret < 0)
+ 				return ret;
++			{
++				struct unicode_list *list = &(*uclistheadsp)[fontpos0 + i];
++				struct unicode_seq *seq;
++
++				while (list) {
++					seq = list->seq;
++					while (seq) {
++						if (seq->uc > 0xffff)
++							*bit21 = 1;
++						seq = seq->next;
++					}
++					list = list->prev;
++					if (list == &(*uclistheadsp)[fontpos0 + i])
++						break;
++				}
++			}
+ 		}
+ 		if (inptr != endptr) {
+ 			KFONT_ERR(ctx, _("Input file: trailing garbage"));
+--- a/src/libkfont/setfont.c
++++ b/src/libkfont/setfont.c
+@@ -185,21 +185,25 @@ err:
+ static int
+ do_loadfont(struct kfont_context *ctx, int fd, const unsigned char *inbuf,
+ 		unsigned int width, unsigned int height, unsigned int hwunit,
+-		unsigned int fontsize, const char *filename)
++	    unsigned int fontsize, const char *filename)
+ {
+ 	if (height <= 32 && width <= 32)
+ 		/* This can work with pre-6.2 kernels and its size and vpitch limitations */
+-		return try_loadfont(ctx, fd, inbuf, width, height, 32, hwunit, fontsize, filename);
++		return try_loadfont(ctx, fd, inbuf, width, height, 32, hwunit,
++				    fontsize, filename);
+ 	else
+-		return try_loadfont(ctx, fd, inbuf, width, height, height, hwunit, fontsize, filename);
++		return try_loadfont(ctx, fd, inbuf, width, height, height,
++				    hwunit, fontsize, filename);
+ }
+ 
+ static int
+ do_loadtable(struct kfont_context *ctx, int fd, struct unicode_list *uclistheads,
+-		unsigned int fontsize)
++	     unsigned int fontsize, int bit21)
+ {
+ 	struct unimapdesc ud;
+ 	struct unipair *up = NULL;
++	struct unimapdesc21 ud21;
++	struct unipair21 *up21 = NULL;
+ 	unsigned int i, ct = 0, maxct;
+ 	struct unicode_list *ul;
+ 	struct unicode_seq *us;
+@@ -215,11 +219,23 @@ do_loadtable(struct kfont_context *ctx,
+ 			ul = ul->next;
+ 		}
+ 	}
+-
+-	up = malloc(maxct * sizeof(*up));
+-	if (!up) {
+-		KFONT_ERR(ctx, "malloc: %m");
+-		return -EX_OSERR;
++	/* The old ioctl has a 16-bit count. */
++	if (maxct > USHRT_MAX)
++		bit21 = 1;
++
++	if (bit21) {
++		up21 = malloc(maxct * sizeof(*up21));
++		if (!up21) {
++			KFONT_ERR(ctx, "malloc: %m");
++			return -EX_OSERR;
++		}
++	}
++	else {
++		up = malloc(maxct * sizeof(*up));
++		if (!up) {
++			KFONT_ERR(ctx, "malloc: %m");
++			return -EX_OSERR;
++		}
+ 	}
+ 
+ 	for (i = 0; i < fontsize; i++) {
+@@ -229,8 +245,14 @@ do_loadtable(struct kfont_context *ctx,
+ 		while (ul) {
+ 			us = ul->seq;
+ 			if (us && !us->next) {
+-				up[ct].unicode = (unsigned short) us->uc;
+-				up[ct].fontpos = (unsigned short) i;
++				if (bit21) {
++					up21[ct].unicode = (unsigned) us->uc;
++					up21[ct].fontpos = (unsigned) i;
++				}
++				else {
++					up[ct].unicode = (unsigned short) us->uc;
++					up[ct].fontpos = (unsigned short) i;
++				}
+ 				ct++;
+ 				if (ctx->verbose > 1)
+ 					printf(" %04x", us->uc);
+@@ -250,7 +272,7 @@ do_loadtable(struct kfont_context *ctx,
+ 			printf("\n");
+ 	}
+ 
+-	if (ct > USHRT_MAX || ct != maxct) {
++	if (ct != maxct) {
+ 		KFONT_ERR(ctx, _("bug in do_loadtable"));
+ 		ret = -EX_SOFTWARE;
+ 		goto err;
+@@ -258,17 +280,26 @@ do_loadtable(struct kfont_context *ctx,
+ 
+ 	KFONT_INFO(ctx, _("Loading Unicode mapping table..."));
+ 
+-	ud.entry_ct = (unsigned short) ct;
+-	ud.entries  = up;
++	if (bit21) {
++		ud21.entry_ct = ct;
++		ud21.entries = up21;
++	}
++	else {
++		ud.entry_ct = (unsigned short) ct;
++		ud.entries  = up;
++	}
+ 
+-	if (kfont_put_unicodemap(ctx, fd, NULL, &ud) < 0) {
++	if (kfont_put_unicodemap(ctx, fd, NULL, bit21, &ud, &ud21) < 0) {
+ 		ret = -EX_OSERR;
+ 		goto err;
+ 	}
+ 
+ 	ret = 0;
+ err:
+-	free(up);
++	if (bit21)
++		free(up21);
++	else
++		free(up);
+ 	return ret;
+ }
+ 
+@@ -286,6 +317,7 @@ kfont_load_fonts(struct kfont_context *c
+ 	struct kbdfile *fp = NULL;
+ 	int i;
+ 	int ret = 0;
++	int bit21 = 0;
+ 
+ 	if (ifilct == 1)
+ 		return kfont_load_font(ctx, fd, ifiles[0], iunit, hwunit, no_m, no_u);
+@@ -321,12 +353,18 @@ kfont_load_fonts(struct kfont_context *c
+ 
+ 		if (kfont_read_psffont(ctx, kbdfile_get_file(fp), &inbuf,
+ 			&inputlth, &fontbuf, &fontbuflth, &width, &height, &fontsize,
+-			bigfontsize, no_u ? NULL : &uclistheads)) {
++				       bigfontsize, no_u ? NULL : &uclistheads,
++				       &bit21)) {
+ 			KFONT_ERR(ctx, _("When loading several fonts, all must be psf fonts - %s isn't"),
+ 			    kbdfile_get_pathname(fp));
+ 			ret = -EX_DATAERR;
+ 			goto end;
+ 		}
++		if (bit21) {
++			KFONT_ERR(ctx, _("Full Unicode fonts aren't (yet) handled by this program."));
++			ret = -EX_DATAERR;
++			goto end;
++		}
+ 
+ 		if (!height) {
+ 			unsigned int bytewidth;
+@@ -372,10 +410,10 @@ kfont_load_fonts(struct kfont_context *c
+ 	}
+ 
+ 	ret = do_loadfont(ctx, fd, bigfontbuf, bigwidth, bigheight, hwunit,
+-		bigfontsize, NULL);
++			  bigfontsize, NULL);
+ 
+ 	if (!ret && uclistheads && !no_u)
+-		ret = do_loadtable(ctx, fd, uclistheads, bigfontsize);
++		ret = do_loadtable(ctx, fd, uclistheads, bigfontsize, 0);
+ 
+ end:
+ 	free(bigfontbuf);
+@@ -398,6 +436,7 @@ kfont_load_font(struct kfont_context *ct
+ 	unsigned char *inbuf, *fontbuf;
+ 	unsigned int inputlth, fontbuflth, fontsize, offset;
+ 	struct unicode_list *uclistheads;
++	int bit21 = 0;
+ 	int ret;
+ 
+ 	if (!(fp = kbdfile_new(NULL))) {
+@@ -447,10 +486,11 @@ kfont_load_font(struct kfont_context *ct
+ 	height = 0;
+ 	uclistheads = NULL;
+ 
+-	if (!kfont_read_psffont(ctx, kbdfile_get_file(fp), &inbuf, &inputlth,
+-		&fontbuf, &fontbuflth, &width, &height, &fontsize, 0,
+-		no_u ? NULL : &uclistheads)) {
+-
++	ret = kfont_read_psffont(ctx, kbdfile_get_file(fp), &inbuf, &inputlth,
++				 &fontbuf, &fontbuflth, &width, &height, &fontsize, 0,
++				 no_u ? NULL : &uclistheads,
++				 &bit21);
++	if (!ret) {
+ 		/* we've got a psf font */
+ 		if (!height) {
+ 			unsigned int bytewidth;
+@@ -459,12 +499,13 @@ kfont_load_font(struct kfont_context *ct
+ 		}
+ 
+ 		ret = do_loadfont(ctx, fd, fontbuf, width, height, hwunit,
+-			fontsize, kbdfile_get_pathname(fp));
++				  fontsize, kbdfile_get_pathname(fp));
+ 		if (ret < 0)
+ 			goto end;
+ 
+ 		if (uclistheads && !no_u) {
+-			ret = do_loadtable(ctx, fd, uclistheads, fontsize);
++			ret = do_loadtable(ctx, fd, uclistheads, fontsize,
++					   bit21);
+ 			if (ret < 0)
+ 				goto end;
+ 		}
+@@ -605,16 +646,28 @@ save_font(struct kfont_context *ctx, int
+ 		FILE *fpo, int unimap_follows,
+ 		unsigned int *count, int *utf8)
+ {
+-/* this is the max font size the kernel is willing to handle */
+-	unsigned char buf[MAXFONTSIZE];
++	unsigned char *buf;
+ 
+ 	unsigned int i, ct, width, height, bytewidth, charsize, kcharsize, vpitch;
+-	int ret;
++	int ret = 0;
+ 
+-	ct = sizeof(buf) / (64 * 128 / 8); /* max size 64x128, 8 bits/byte */
++	/* How large is it? A character has at most 128 rows. */
++	ct = width = height = 0;
++	if (kfont_get_font(ctx, consolefd, NULL, &ct, &width, &height, NULL) < 0)
++		return -EX_OSERR;
+ 
+-	if (kfont_get_font(ctx, consolefd, buf, &ct, &width, &height, &vpitch) < 0)
++	buf = calloc(ct ? ct : 512, (width ? (width + 7) / 8 : 8) * 128);
++	if (!buf) {
++		KFONT_ERR(ctx, "malloc: %m");
+ 		return -EX_OSERR;
++	}
++	if (!ct)
++		ct = 512;
++
++	if (kfont_get_font(ctx, consolefd, buf, &ct, &width, &height, &vpitch) < 0) {
++		ret = -EX_OSERR;
++		goto end;
++	}
+ 
+ 	/* save as efficiently as possible */
+ 	if (!height)
+@@ -638,7 +691,7 @@ save_font(struct kfont_context *ctx, int
+ 
+ 		ret = writepsffontheader(ctx, fpo, width, height, ct, &psftype, flags);
+ 		if (ret < 0)
+-			return ret;
++			goto end;
+ 
+ 		if (utf8)
+ 			*utf8 = (psftype == 2);
+@@ -650,7 +703,8 @@ save_font(struct kfont_context *ctx, int
+ 		for (i = 0; i < ct; i++) {
+ 			if (fwrite(buf + (i * kcharsize), charsize, 1, fpo) != 1) {
+ 				KFONT_ERR(ctx, _("Cannot write font file: %m"));
+-				return -EX_IOERR;
++				ret = -EX_IOERR;
++				goto end;
+ 			}
+ 		}
+ 		KFONT_INFO(ctx,
+@@ -661,7 +715,10 @@ save_font(struct kfont_context *ctx, int
+ 	if (count)
+ 		*count = ct;
+ 
+-	return 0;
++	ret = 0;
++end:
++	free(buf);
++	return ret;
+ }
+ 
+ int
+--- a/src/psfxtable.c
++++ b/src/psfxtable.c
+@@ -45,6 +45,7 @@ int main(int argc, char **argv)
+ 	unsigned char *inbuf, *fontbuf;
+ 	unsigned int inbuflth, fontbuflth;
+ 	struct unicode_list *uclistheads = NULL;
++	int bit21 = 0;
+ 
+ 	setuplocale();
+ 
+@@ -144,7 +145,7 @@ int main(int argc, char **argv)
+ 
+ 	if (kfont_read_psffont(kfont, ifil, &inbuf, &inbuflth, &fontbuf,
+ 				&fontbuflth, &width, &height, &fontlen, 0,
+-				itab ? NULL : &uclistheads) < 0)
++				itab ? NULL : &uclistheads, &bit21) < 0)
+ 		kbd_error(EX_DATAERR, 0, _("Bad magic number on %s"), ifname);
+ 
+ 	fclose(ifil);
+--- a/src/showconsolefont.c
++++ b/src/showconsolefont.c
+@@ -36,7 +36,7 @@ leave(struct kfont_context *ctx, int n)
+ 		kbd_warning(0, _("failed to restore original translation table"));
+ 		n = EXIT_FAILURE;
+ 	}
+-	if (have_ounimap && kfont_put_unicodemap(ctx, fd, NULL, &ounimap)) {
++	if (have_ounimap && kfont_put_unicodemap(ctx, fd, NULL, 0, &ounimap, NULL)) {
+ 		kbd_warning(0, _("failed to restore original unimap"));
+ 		n = EXIT_FAILURE;
+ 	}
+@@ -92,7 +92,7 @@ setnewunicodemap(struct kfont_context *c
+ 	for (i = 0; i < cnt; i++)
+ 		nunimap.entries[list[i]].unicode = (unsigned short) (BASE + i);
+ 
+-	if (kfont_put_unicodemap(ctx, fd, NULL, &nunimap))
++	if (kfont_put_unicodemap(ctx, fd, NULL, 0, &nunimap, NULL))
+ 		leave(ctx, EXIT_FAILURE);
+ }
+ 
+@@ -176,10 +176,15 @@ int main(int argc, char **argv)
+ 		kbd_warning(errno, _("Unable to read keyboard mode"));
+ 		leave(kfont, EX_OSERR);
+ 	}
+-	if (mode == K_UNICODE)
+-		space = "\xef\x80\xa0"; /* U+F020 (direct-to-font space) */
+-	else
+-		space = " ";
++	/* Without a map entry this is glyph 32. With 21-bit glyphs, U+F020 is an ordinary character. */
++	space = " ";
++
++	/* The table below replaces the Unicode map for a moment, with 16 bits. */
++	nr = rows = cols = 0;
++	if (!info && !kfont_get_font(kfont, fd, NULL, &nr, &rows, &cols, NULL) && nr > 512) {
++		printf(_("Too many characters to print individually\n"));
++		info = 1;
++	}
+ 
+ 	if (info) {
+ 		nr = rows = cols = 0;
+--- a/tests/libkfont/libkfont-test08.c
++++ b/tests/libkfont/libkfont-test08.c
+@@ -155,7 +155,7 @@ test_put_unicodemap_retry_then_success(v
+ 	ops.ioctl_fn = fake_ioctl_put_unicodemap_retry;
+ 	kfont_set_ops(ctx, &ops);
+ 
+-	if (kfont_put_unicodemap(ctx, 53, &ui, &ud) != 0)
++	if (kfont_put_unicodemap(ctx, 53, &ui, 0, &ud, NULL) != 0)
+ 		kbd_error(EXIT_FAILURE, 0, "kfont_put_unicodemap failed");
+ 
+ 	if (clr_call_count != 3U || put_call_count != 3U)
+@@ -184,14 +184,14 @@ test_put_unicodemap_failure_paths(void)
+ 	put_call_count = 0;
+ 	ops.ioctl_fn = fake_ioctl_put_unicodemap_fail;
+ 	kfont_set_ops(ctx, &ops);
+-	if (kfont_put_unicodemap(ctx, 59, &ui_retry, &ud) == 0)
++	if (kfont_put_unicodemap(ctx, 59, &ui_retry, 0, &ud, NULL) == 0)
+ 		kbd_error(EXIT_FAILURE, 0, "retry-limit failure unexpectedly succeeded");
+ 	if (clr_call_count != 2U || put_call_count != 2U)
+ 		kbd_error(EXIT_FAILURE, 0, "unexpected retry-limit call counts");
+ 
+ 	clr_call_count = 0;
+ 	put_call_count = 0;
+-	if (kfont_put_unicodemap(ctx, 61, &ui_clear, &ud) == 0)
++	if (kfont_put_unicodemap(ctx, 61, &ui_clear, 0, &ud, NULL) == 0)
+ 		kbd_error(EXIT_FAILURE, 0, "clear failure unexpectedly succeeded");
+ 	if (clr_call_count != 1U || put_call_count != 0U)
+ 		kbd_error(EXIT_FAILURE, 0, "unexpected clear-failure call counts");
+--- a/tests/libkfont/libkfont-test13.c
++++ b/tests/libkfont/libkfont-test13.c
+@@ -20,6 +20,7 @@ fill_test_font(unsigned char *buf, size_
+ int
+ main(int argc KBD_ATTR_UNUSED, char **argv KBD_ATTR_UNUSED)
+ {
++	int bit21 = 0;
+ 	struct kfont_context *ctx;
+ 	unsigned char psf[sizeof(struct psf1_header) + TEST_GLYPH_COUNT * TEST_GLYPH_SIZE];
+ 	unsigned char *allbuf = NULL;
+@@ -54,7 +55,7 @@ main(int argc KBD_ATTR_UNUSED, char **ar
+ 	rewind(fp);
+ 
+ 	if (kfont_read_psffont(ctx, fp, &allbuf, &allsz, &fontbuf, &fontsz,
+-			&fontwidth, &fontheight, &fontlen, 0, NULL) != 0)
++			&fontwidth, &fontheight, &fontlen, 0, NULL, &bit21) != 0)
+ 		kbd_error(EXIT_FAILURE, 0, "kfont_read_psffont failed");
+ 
+ 	fclose(fp);
+--- a/tests/libkfont/libkfont-test15.c
++++ b/tests/libkfont/libkfont-test15.c
+@@ -52,6 +52,7 @@ free_uclist(struct unicode_list *heads,
+ int
+ main(int argc KBD_ATTR_UNUSED, char **argv KBD_ATTR_UNUSED)
+ {
++	int bit21 = 0;
+ 	struct kfont_context *ctx;
+ 	unsigned char psf[sizeof(struct psf2_header) + TEST_GLYPH_COUNT * TEST_CHARSIZE + 9];
+ 	unsigned char *allbuf = NULL;
+@@ -123,7 +124,7 @@ main(int argc KBD_ATTR_UNUSED, char **ar
+ 	rewind(fp);
+ 
+ 	if (kfont_read_psffont(ctx, fp, &allbuf, &allsz, &fontbuf, &fontsz,
+-			&fontwidth, &fontheight, &fontlen, 0, &uclistheads) != 0)
++			&fontwidth, &fontheight, &fontlen, 0, &uclistheads, &bit21) != 0)
+ 		kbd_error(EXIT_FAILURE, 0, "kfont_read_psffont failed");
+ 
+ 	fclose(fp);
+--- a/tests/libkfont/libkfont-test17.c
++++ b/tests/libkfont/libkfont-test17.c
+@@ -46,6 +46,7 @@ read_u32le(const unsigned char *src)
+ int
+ main(int argc KBD_ATTR_UNUSED, char **argv KBD_ATTR_UNUSED)
+ {
++	int bit21 = 0;
+ 	struct kfont_context *ctx;
+ 	unsigned char bad_psf[sizeof(struct psf2_header) + 1 + 2];
+ 	unsigned char header_out[sizeof(struct psf2_header)];
+@@ -91,7 +92,7 @@ main(int argc KBD_ATTR_UNUSED, char **ar
+ 	allbuf = bad_psf;
+ 	allsz = sizeof(bad_psf);
+ 	ret = kfont_read_psffont(ctx, NULL, &allbuf, &allsz, &fontbuf, &fontsz,
+-			&fontwidth, &fontheight, &fontlen, 0, &uclistheads);
++			&fontwidth, &fontheight, &fontlen, 0, &uclistheads, &bit21);
+ 	if (ret != -EX_DATAERR)
+ 		kbd_error(EXIT_FAILURE, 0, "expected invalid UTF-8 failure, got %d", ret);
+ 
+--- a/tests/libkfont/libkfont-test18.c
++++ b/tests/libkfont/libkfont-test18.c
+@@ -52,6 +52,7 @@ static void
+ expect_read_failure(struct kfont_context *ctx, unsigned char *psf, unsigned int size,
+ 		unsigned int glyph_count, int expected_ret, const char *what)
+ {
++	int bit21 = 0;
+ 	unsigned char *allbuf = psf;
+ 	unsigned char *fontbuf = NULL;
+ 	struct unicode_list *uclistheads = NULL;
+@@ -63,7 +64,7 @@ expect_read_failure(struct kfont_context
+ 	int ret;
+ 
+ 	ret = kfont_read_psffont(ctx, NULL, &allbuf, &allsz, &fontbuf, &fontsz,
+-			&fontwidth, &fontheight, &fontlen, 0, &uclistheads);
++			&fontwidth, &fontheight, &fontlen, 0, &uclistheads, &bit21);
+ 	if (ret != expected_ret)
+ 		kbd_error(EXIT_FAILURE, 0, "%s: expected %d, got %d", what, expected_ret, ret);
+ 
