@@ -1,7 +1,7 @@
 #!/bin/sh
 # Write a patch from the difference between work/linux-base and a patched tree. Text above the first file in the
 # patch (credits, changes) is kept. Usage: make-patch.sh [colors|glyph21|combined]
-P=$(cd "$(dirname "$0")/.." && pwd)
+P=$(cd "$(dirname "$0")/../.." && pwd)
 case ${1:-colors} in
 	colors) src=linux; n=fbcon-truecolor;;
 	glyph21) src=linux-glyph21; n=glyph21;;

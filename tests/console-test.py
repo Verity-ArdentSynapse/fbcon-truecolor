@@ -1,24 +1,35 @@
 #!/usr/bin/env python3
-"""Test big fonts and 24-bit colours on the native Linux console.
+"""Test 24-bit colours, and big fonts if you have them, on the native Linux console.
 
-Run it on a text console (Ctrl+Alt+F1...), as your normal user:  python3 tests/console-test.py
+Run it on a text console (Ctrl+Alt+F2...), as your normal user:  python3 tests/console-test.py
 Answer each screen with y (yes), n (no) or s (skip). Results go to ~/fbcon-test.log.
-console-pages.py plays it in a VM and takes a picture of each screen.
-Options: --anyway  run although the kernel or terminal is not the right one
+What your kernel, font or system doesn't have (big fonts, vim, tmux) is left out.
+Options: --font FILE  also load this font, and go back to the font you have now
+         --big        test the signs of a big font, although none was found
+         --anyway     run although the kernel or terminal is not the right one
 """
-import gzip, os, re, shutil, struct, subprocess, sys, tempfile, time
+import builtins, gzip, os, re, shutil, struct, subprocess, sys, tempfile, time
 
 ME = os.path.realpath(__file__)
 HOME = os.path.expanduser('~')
 LOG = os.environ.get('FBCON_TEST_LOG', HOME + '/fbcon-test.log')
 COLORS = os.path.join(os.path.dirname(ME), 'colors.sh')
-BIG = '/usr/local/share/consolefonts/ter-big.psf.gz'
-SMALL = 'ter-v32b'
+big = True  # a font with more than 512 glyphs is loaded
+# What to show instead of the signs that only big fonts have
+PLAIN = str.maketrans('\uf015\ue0b0\uf07b\u2713\u2605\u2603\u28ff\u256d\u256e\u03b1\U0001d670', '#>%+*&=\u250c\u2510aA')
 R = '\033[0m'
 results = []
 
 sys.stdout.reconfigure(encoding='utf-8')
 sys.stdin.reconfigure(encoding='utf-8', errors='replace')
+
+
+def plain(s):
+    return s if big else s.translate(PLAIN)
+
+
+def print(*args, **kw):
+    builtins.print(*(plain(a) if isinstance(a, str) else a for a in args), **kw)
 
 
 def rgb(r, g, b, bg=False):
@@ -59,6 +70,11 @@ def page(title):
 
 
 def glyphs():
+    if not big:
+        print('  ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz\n  0123456789 !"#$%&()*+,-./:;<=>?@[]^_{|}~\n')
+        print('  \u250c' + '\u2500' * 20 + '\u2510\n  \u2502 no gaps in the     \u2502\n  \u2502 lines of the box   \u2502'
+              '\n  \u2514' + '\u2500' * 20 + '\u2518')
+        return
     print('  icons       \uf015 house   \uf07b folder   \uf09b GitHub cat   \ue712 penguin')
     print('  powerline   \ue0b0 solid triangle to the right   \ue0b2 solid triangle to the left')
     print('  symbols     \u2713 tick   \u2717 cross   \u2605 star   \u2603 snowman   \u2600 sun   \u2665 heart')
@@ -93,6 +109,18 @@ def console_font():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def big_font_option():
+    """True or False: CONFIG_FB_GLYPH_21BIT of the running kernel. None: its config can't be read."""
+    release = os.uname().release
+    for name in ('/proc/config.gz', f'/boot/config-{release}', f'/lib/modules/{release}/config'):
+        try:
+            with (gzip.open if name.endswith('.gz') else open)(name, 'rt') as f:
+                return 'CONFIG_FB_GLYPH_21BIT=y\n' in f.read()
+        except OSError:
+            pass
+    return None
+
+
 def setfont(name):
     p = subprocess.run(['setfont', name], capture_output=True, text=True, errors='replace')
     return p.returncode == 0, p.stderr.strip()
@@ -106,20 +134,68 @@ def kernel_log():
             if re.search(r'Oops|BUG:|WARNING:|KASAN|general protection|Call Trace', l)]
 
 
+def font_page(name, font):
+    global big
+    page('10. Another font and back')
+    line(f'{name} is loaded for 3 seconds, then the font you have now. Press Enter. ')
+    was = big
+    with tempfile.TemporaryDirectory(prefix='fbcon-test-') as d:
+        subprocess.run(['setfont', '-O', d + '/before'], stderr=subprocess.DEVNULL)
+        try:
+            ok1, e1 = setfont(name)
+            other, e2 = console_font()
+            big = bool(other) and other[0] > 512
+            glyphs()
+            time.sleep(3)
+        finally:
+            ok3, e3 = setfont(d + '/before')
+            big = was
+    page('10. Another font and back')
+    glyphs()
+    print()
+    auto('load the other font', ok1 and bool(other), e1 or e2 or f'{other[0]} glyphs')
+    now, err = console_font()
+    auto('load the first font again', ok3 and now == font, e3 or err or f'{now[0]} glyphs')
+    ask('font change', 'Is everything above right again?')
+
+
+def vim_page():
+    page('6. vim')
+    line('vim opens a file with these signs. Move around, select with v, then leave with :q!  Press Enter. ')
+    with tempfile.NamedTemporaryFile('w', suffix='.py', encoding='utf-8') as f:
+        f.write(plain('# \uf015 house \ue0b0 \u256d\u2500\u2500\u256e \u2713 \u28ff \U0001d670\n'
+                + ''.join(f'def f{i}(x):  # \u2713 \u03b1 {i}\n    return "\uf07b" * {i}\n\n' for i in range(60))))
+        f.flush()
+        subprocess.run(['vim', f.name])
+    ask('vim', 'Signs and colours right in vim, and this screen restored after it?')
+
+
+def tmux_page():
+    page('7. tmux')
+    line('tmux starts with the same signs. Press Enter in it to leave. Press Enter now. ')
+    env = {k: v for k, v in os.environ.items() if k != 'TMUX'}
+    subprocess.run(['tmux', '-L', 'fbcon-test', 'new-session', f'{sys.executable} {ME} --glyphs{" --big" if big else ""}'], env=env)
+    ask('tmux', 'Signs, colours and status line right in tmux?')
+
+
 def main():
+    global big
     anyway = '--anyway' in sys.argv
+    new_font = sys.argv[sys.argv.index('--font') + 1] if '--font' in sys.argv[:-1] else None
     print('Checks without you:')
     try:
         tty = os.ttyname(0)
     except OSError:
         tty = 'none'
     native = bool(re.fullmatch(r'/dev/tty[0-9]+', tty))
-    with gzip.open('/proc/config.gz', 'rt') as f:
-        option = 'CONFIG_FB_GLYPH_21BIT=y\n' in f.read()
-    if not (native and option) and not anyway:
-        if not option:
-            print(f'\nThis is kernel {os.uname().version.split()[0]}, without big-font support. Install the new one:\n'
-                  '  sudo kmanage install\nthen reboot and start this script again.')
+    try:
+        with open('/sys/class/graphics/fbcon/truecolor') as f:
+            tc = f.read().strip()
+    except OSError as e:
+        tc = str(e)
+    if not (native and tc == '1') and not anyway:
+        if tc != '1':
+            print(f"\nThis kernel, {os.uname().release}, doesn't show 24-bit colours: ./install.sh check says more.")
         if not native:
             print(f'\nThis is {tty}, not a native console. Use Ctrl+Alt+F1..F6, outside tmux.')
         return 2
@@ -127,23 +203,22 @@ def main():
     with open(LOG, 'w') as f:
         f.write(f'fbcon-test {time.strftime("%F %T")}  {os.uname().version}\n{tty} TERM={os.environ.get("TERM")} '
                 f'COLORTERM={os.environ.get("COLORTERM")} size={tuple(shutil.get_terminal_size())}\n')
-    auto('kernel has 21-bit glyphs', option)
     auto('native console', native, tty)
-    try:
-        with open('/sys/class/graphics/fbcon/truecolor') as f:
-            tc = f.read().strip()
-    except OSError as e:
-        tc = str(e)
     auto('24-bit colours on', tc == '1', '' if tc == '1' else tc)
     auto('TERM and COLORTERM', os.environ.get('TERM') == 'linux-256color' and os.environ.get('COLORTERM') == 'truecolor',
          f'{os.environ.get("TERM")} {os.environ.get("COLORTERM")}')
     font, err = console_font()
-    auto('big font loaded at boot', bool(font) and font[0] > 512, f'{font[0]} glyphs, {font[1]}x{font[2]}' if font else err)
+    big = '--big' in sys.argv or bool(font and font[0] > 512)
+    option = big_font_option()
+    print(f'       font: {f"{font[0]} glyphs, {font[1]}x{font[2]}" if font else "unknown, " + str(err)}')
+    if not big:
+        print('       Signs of big fonts are left out: ' + ('this kernel only has fonts up to 512 glyphs.' if option is False
+              else 'no such font is loaded.'))
     before = kernel_log()
-    auto('kernel log clean', before == [], 'dmesg not readable' if before is None else (before or [''])[0])
-    if font and font[0] <= 512:
-        ok, err = setfont(BIG)
-        auto('loading the big font by hand', ok, err)
+    if before is None:
+        record('kernel log', 'skip', 'dmesg not readable')
+    else:
+        auto('kernel log clean', before == [], (before or [''])[0])
     line('\nPress Enter to start the screens. ')
 
     page('1. Characters')
@@ -156,7 +231,7 @@ def main():
     ask('colours', 'Are the gradients smooth, without wrong or missing cells?')
 
     page('3. Characters and colours together')
-    icons = '\uf015\ue0b0\u2713\u2605\u28ff\u2588\uf09b\u256d\u0416\U0001d670'
+    icons = '#%@&$*+=XO' if not big else '\uf015\ue0b0\u2713\u2605\u28ff\u2588\uf09b\u256d\u0416\U0001d670'
     for row in range(8):
         print('  ' + ''.join(rgb(255 - i * 4, 40 + row * 25, i * 4) + icons[(i + row) % len(icons)] for i in range(60)) + R)
     print()
@@ -165,7 +240,7 @@ def main():
         c[i] = 170
         print('  ' + rgb(*c, bg=True) + rgb(255, 255, 255) + f' \uf07b {name:6}' + R + rgb(*c) + '\ue0b0' + R, end='')
     print('\n\n  \033[7m reverse \u2713 \033[0m  \033[1mbold \u2713\033[0m  \033[4munderline \u2713\033[0m')
-    ask('characters and colours', 'Signs in a red-to-blue gradient, then red, green and blue labels with matching triangles?')
+    ask('characters and colours', 'Signs in a red-to-blue gradient, then red, green and blue labels, each with a sign in its colour behind it?')
 
     page('4. Scrolling, inserting, deleting')
     print('  Lines 1-200 scroll in a box of 10 lines; the frame must stay still.\n  ' + '\u2550' * 40)
@@ -176,7 +251,7 @@ def main():
         time.sleep(0.004)
     print('\033[r\033[17;1H  before: \uf015\u2713\u2605\u2603\n  insert: \uf015\u2713\u2605\u2603\033[12G' + '\033[3@' + 'abc')
     print('  delete: \uf015xyz\u2713\u2605\u2603\033[12G\033[3P')
-    ask('scrolling and editing', 'Lines 191-200 between two unbroken double lines; "insert" has abc after the house; '
+    ask('scrolling and editing', 'Lines 191-200 between two unbroken double lines; "insert" has abc after the first sign; '
         '"delete" looks like "before"?')
 
     page('5. Second screen')
@@ -187,20 +262,14 @@ def main():
     print('\033[?1049l', end='', flush=True)
     ask('second screen', 'Did the first screen come back unchanged?')
 
-    page('6. vim')
-    line('vim opens a file with these signs. Move around, select with v, then leave with :q!  Press Enter. ')
-    with tempfile.NamedTemporaryFile('w', suffix='.py', encoding='utf-8') as f:
-        f.write('# \uf015 house \ue0b0 \u256d\u2500\u2500\u256e \u2713 \u28ff \U0001d670\n'
-                + ''.join(f'def f{i}(x):  # \u2713 \u03b1 {i}\n    return "\uf07b" * {i}\n\n' for i in range(60)))
-        f.flush()
-        subprocess.run(['vim', f.name])
-    ask('vim', 'Signs and colours right in vim, and this screen restored after it?')
-
-    page('7. tmux')
-    line('tmux starts with the same signs. Press Enter in it to leave. Press Enter now. ')
-    env = {k: v for k, v in os.environ.items() if k != 'TMUX'}
-    subprocess.run(['tmux', '-L', 'fbcon-test', 'new-session', f'{sys.executable} {ME} --glyphs'], env=env)
-    ask('tmux', 'Signs, colours and status line right in tmux?')
+    if shutil.which('vim'):
+        vim_page()
+    else:
+        record('vim', 'skip', 'not installed')
+    if shutil.which('tmux'):
+        tmux_page()
+    else:
+        record('tmux', 'skip', 'not installed')
 
     page('8. Switching consoles')
     glyphs()
@@ -209,7 +278,7 @@ def main():
     ask('switching consoles', 'Screen unchanged after coming back, and the other console fine?')
 
     page('9. Copy with the mouse')
-    want = '\uf015 \ue0b0 \u256d\u2500\u256e \u2713 \u0416 \u28ff \U0001d670 end'
+    want = '\u250c\u2500\u2510 colours 123 end' if not big else '\uf015 \ue0b0 \u256d\u2500\u256e \u2713 \u0416 \u28ff \U0001d670 end'
     print('  Select exactly the text between the brackets with the left button, then paste with the middle\n'
           '  button and press Enter. Only Enter skips it.\n')
     print(f'  [{want}]\n')
@@ -221,27 +290,16 @@ def main():
         record('mouse copy', 'skip')
     ask('mouse highlight', 'Was the selection highlighted cleanly, with no marks left by the pointer?')
 
-    page('10. Small font and back')
-    line('The 512-glyph font is loaded for 3 seconds, then the big one again. Press Enter. ')
-    try:
-        ok1, e1 = setfont(SMALL)
-        small, e2 = console_font()
-        glyphs()
-        time.sleep(3)
-    finally:
-        ok3, e3 = setfont(BIG)
-    page('10. Small font and back')
-    glyphs()
-    print()
-    auto('load the small font', ok1 and bool(small) and small[0] == 512, e1 or e2 or f'{small[0]} glyphs')
-    now, err = console_font()
-    auto('load the big font again', ok3 and bool(now) and now[0] > 512, e3 or err or f'{now[0]} glyphs')
-    ask('font change', 'Is everything above right again? (Missing signs in the small font are normal.)')
+    if new_font and font:
+        font_page(new_font, font)
+    else:
+        record('font change', 'skip', 'no --font' if font else 'setfont cannot read the font')
 
     page('Result')
     after = kernel_log()
     new = None if after is None or before is None else [l for l in after if l not in before]
-    auto('no new kernel errors', new == [], 'dmesg not readable' if new is None else (new or [''])[0])
+    if new is not None:
+        auto('no new kernel errors', new == [], (new or [''])[0])
     return 0
 
 
@@ -255,7 +313,10 @@ def summary():
 
 
 if __name__ == '__main__':
+    if '--help' in sys.argv or '-h' in sys.argv:
+        sys.exit(__doc__)
     if '--glyphs' in sys.argv:
+        big = '--big' in sys.argv
         glyphs()
         print('\n  ' + ''.join(rgb(255 - i * 4, 100, i * 4, bg=True) + ' ' for i in range(60)) + R)
         line('\n  Press Enter to leave tmux. ')

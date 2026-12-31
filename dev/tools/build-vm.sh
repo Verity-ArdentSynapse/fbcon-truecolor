@@ -3,11 +3,11 @@
 # base: unpatched. off: patched, option off. fast: patched. debug: with KASAN, lockdep and failure injection.
 # themes: patched, one kernel (theme-NAME) for each choice of default colours.
 # c16-*, c32-*: off, fast, debug, legacy or (only c16) vga, with the VGA text console, from work/linux-combined, without and with 21-bit glyphs.
-# cm1 to cm4: work/linux-cmN, the combined patch with a bug put in, for tests/mutants.sh.
+# cm1 to cm4: work/linux-cmN, the combined patch with a bug put in on purpose, to see that the tests notice.
 # g21off, g21on, g21debug: work/linux-glyph21, only the glyphs.
-# legacy: with fbcon's legacy acceleration and rotation. mut: work/linux-mut, for tests/mutants.sh.
+# legacy: with fbcon's legacy acceleration and rotation. mut: work/linux-mut, the same for the colour patch.
 set -e
-T=$(cd "$(dirname "$0")" && pwd); W=${WORK:-$T/../work}; W=$(cd "$W" && pwd)
+T=$(cd "$(dirname "$0")" && pwd); W=${WORK:-$T/../../work}; W=$(cd "$W" && pwd)
 v=$1; j=${2:-4}
 if [ "$v" = themes ]; then # one output directory, so only vt.c is compiled again for the next one
 	for n in vga modus-vivendi catppuccin-mocha gruvbox-dark nord dracula; do sh "$0" "theme-$n" "$j"; done; exit

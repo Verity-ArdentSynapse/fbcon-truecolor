@@ -4,8 +4,8 @@ The programs run on this machine in a pseudo-terminal, what they print goes to t
 taken out and stay unanswered: nothing in the VM reads the answers, so its tty would echo them onto the screen (^[[2;2R)."""
 import fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
 from PIL import Image, ImageChops
-from vm import VM, WORK, HERE, psf512, psfmap
-SETUP=os.path.join(os.path.dirname(HERE),"setup"); SHOTS=WORK+"/shots"; TI=WORK+"/ti"; BIG=(24,64)
+from vm import VM, WORK, HERE, ROOT, psf512, psfmap
+SETUP=ROOT+"/setup"; SHOTS=WORK+"/shots"; TI=WORK+"/ti"; BIG=(24,64)
 ASK=re.compile(rb"\x1b\[[56]n|\x1b\[[>=]?0?c|\x1bZ")  # cursor position, status, device attributes
 def start(argv,term="linux-256color",color="truecolor"):
     pid,fd=pty.fork()
@@ -31,7 +31,7 @@ def stack(ims,name):
     im.save(f"{SHOTS}/{name}.png")
 def chart():
     """The colour chart, unpatched above patched."""
-    out=subprocess.run(["sh",HERE+"/colors.sh"],stdout=subprocess.PIPE).stdout; ims=[]
+    out=subprocess.run(["sh",ROOT+"/tests/colors.sh"],stdout=subprocess.PIPE).stdout; ims=[]
     for k in ("base","fast"): v=vm(k); v.write(1,out); ims.append(v.shot().crop((0,0,1000,520))); v.close()
     stack(ims,"chart")
 CURSES='''
@@ -56,12 +56,12 @@ def tmux():
     T=["tmux","-L","fbtest"]; t=lambda *a: subprocess.run(T+list(a),capture_output=True)
     v=vm(); p,fd=start(T+["-f",SETUP+"/tmux.conf","new","-s","main","bash --norc"]); time.sleep(1)
     t("set","-g","status-right"," console ")  # no host name in the picture
-    t("send-keys",f"clear; sh {HERE}/colors.sh | tail -n 15 | head -n 12","Enter"); time.sleep(.6)
-    t("split-window","-v","-l","9",f"vim -u {SETUP}/vimrc -i NONE -n -R {HERE}/colors.sh"); time.sleep(1.2)
+    t("send-keys",f"clear; sh {ROOT}/tests/colors.sh | tail -n 15 | head -n 12","Enter"); time.sleep(.6)
+    t("split-window","-v","-l","9",f"vim -u {SETUP}/vimrc -i NONE -n -R {ROOT}/tests/colors.sh"); time.sleep(1.2)
     v.write(1,read(fd)); v.shot().save(SHOTS+"/tmux.png"); t("kill-server"); os.waitpid(p,0); v.close()
 def restore():
     """less and vim must bring back the coloured screen that was there before."""
-    v=vm(); v.write(1,subprocess.run(["sh",HERE+"/colors.sh"],stdout=subprocess.PIPE).stdout); before=v.shot(); bad=0
+    v=vm(); v.write(1,subprocess.run(["sh",ROOT+"/tests/colors.sh"],stdout=subprocess.PIPE).stdout); before=v.shot(); bad=0
     for argv,q in ((["less",HERE+"/run.py"],b"q"),(["vim","-u",SETUP+"/vimrc","-i","NONE","-n","-R",HERE+"/vm.py"],b":q!\r"),(["python3","-c",CURSES,"x"],b"q")):
         p,fd=start(argv); v.write(1,read(fd,1)); inside=v.shot(); os.write(fd,q); v.write(1,read(fd,1)+b"\x1b[?25l"); os.waitpid(p,0); after=v.shot()
         shown=ImageChops.difference(inside,before).getbbox() is not None; row=(0,0,before.width,32*14)

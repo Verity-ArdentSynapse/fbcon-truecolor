@@ -4,6 +4,11 @@ __pycache__/
 *.orig
 *.rej
 /claude-resume.sh
+# kept out of the repo: tests of the tests, and personal settings
+/dev/tests/console-pages.py
+/dev/tests/mutants.sh
+/dev/tests/mutants-glyphs.sh
+/setup/inputrc
 # working notes, about one machine
 /STATE.md
 /HISTORY.md

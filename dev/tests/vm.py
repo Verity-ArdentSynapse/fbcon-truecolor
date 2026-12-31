@@ -4,7 +4,7 @@ from PIL import Image, ImageChops
 HERE = os.path.dirname(os.path.abspath(__file__))
 KVM = os.access("/dev/kvm", os.R_OK | os.W_OK)
 ACCEL = ["-accel", "kvm", "-cpu", "host"] if KVM else ["-accel", "tcg,thread=multi", "-cpu", "max"]  # tcg: slow, not for speed tests
-WORK = os.path.join(os.path.dirname(HERE), "work")
+ROOT = os.path.dirname(os.path.dirname(HERE)); WORK = os.path.join(ROOT, "work")
 
 def initrd():
     d = os.path.join(WORK, "initrd"); out = os.path.join(WORK, "initrd.gz")
@@ -13,9 +13,11 @@ def initrd():
     os.makedirs(d, exist_ok=True)
     subprocess.run(["gcc", "-O2", "-static", "-Wall", "-o", d + "/init", src], check=True)
     r = subprocess.run("echo init | cpio -o -H newc --quiet", shell=True, cwd=d, check=True, stdout=subprocess.PIPE)
-    open(out, "wb").write(gzip.compress(r.stdout)); return out
+    tmp = f"{out}.{os.getpid()}"  # several tests may run at once
+    with open(tmp, "wb") as f: f.write(gzip.compress(r.stdout))
+    os.replace(tmp, out); return out
 
-# KSET=c16 or c32: test the combined patch (tools/build-vm.sh c16-fast ...). "base", "g21..." and "=NAME" stay as they are.
+# KSET=c16 or c32: test the combined patch (dev/tools/build-vm.sh c16-fast ...). "base", "g21..." and "=NAME" stay as they are.
 KSET = os.environ.get("KSET", ""); CELL = 4 if KSET == "c32" else 2  # bytes of a cell in vcsa
 def image(k):
     if k[0] == "=": k = k[1:]
