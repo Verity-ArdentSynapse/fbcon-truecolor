@@ -54,7 +54,8 @@ Apply **one** of these to the kernel:
    until the graphics driver has loaded. Console rotation, Speakup and the braille console can't be used together with it.
 2. `setfont`: patch kbd 2.10.0 with `kbd-2.10.0-glyph21.patch`. On Gentoo: copy it to `/etc/portage/patches/sys-apps/kbd-2.10.0/`
    and emerge kbd again. It works with other kernels as before.
-3. Font: `tools/make-font.c` adds the characters that a PSF2 font lacks, drawn from outline fonts. It changes nothing in the font itself.
+3. Font: `tools/make-font.c` adds the characters that a PSF2 font lacks, drawn from outline fonts. Box drawing
+   lines get the position and thickness of the font's own lines, so that they join. It changes nothing in the font itself.
 
        gcc -O2 -o make-font tools/make-font.c $(pkg-config --cflags --libs freetype2 zlib) -lm
        ./make-font /usr/share/consolefonts/ter-v32b.psf.gz big.psf text:DejaVuSansMono.ttf \
@@ -89,6 +90,8 @@ The combined patch, from `work/linux-combined` (variants `c16-*` without and `c3
     # glyphs.py also needs the variants base, fast and c16-vga
     tests/mutants-glyphs.sh        # four bugs put in on purpose: all must be caught
     tests/setfont.py SETFONT SHOWCONSOLEFONT big.psf small.psf   # the patched kbd programs
+    KSET=c32 tests/console-pages.py SETFONT big.psf   # pictures of the screens of tests/console-test.py
+    tests/console-test.py          # on a real console: asks you about each screen
 
 ## Credits and licence
 This repo is under GPL-2.0, see `LICENSE`, with these exceptions and authors. Nobody listed here is affiliated with this project
