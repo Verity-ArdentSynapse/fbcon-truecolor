@@ -22,5 +22,7 @@ These use the combined patch, in `work/linux-combined`: a copy of `work/linux-ba
 
 ## Other
     dev/tests/install.sh KERNEL            # install.sh on small copies of a kernel source: patch, swap, take out, refuse
+    dev/tests/install-answers.py PATCH [STEP]     # in a distribution's VM (distro-vm): runs install.sh and answers its questions
+    dev/tests/console-shots.sh VM OUT.png [FONT]  # after the reboot: postcheck and the console test, as one picture
     dev/tests/demo.py restore              # less, vim and curses give the screen back; also chart, term, vim, tmux for the screenshots
     dev/tests/speed-tty.py                 # speed of the real console, see the comment in it

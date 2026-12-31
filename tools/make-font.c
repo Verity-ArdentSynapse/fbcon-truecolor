@@ -24,6 +24,9 @@ static unsigned char have[0x110000 / 8 + 1], *bits, *table;
 static size_t nbits, ntable;
 static struct psf2 h;
 static unsigned int pitch;
+// Characters that BASE shows with the glyph of a similar one (a single line for a double one, x for a cross)
+static struct { uint32_t c, glyph; } standin[1 << 16];
+static size_t nstandin;
 
 static void die(const char *m, const char *a) { fprintf(stderr, "make-font: %s %s\n", m, a); exit(1); }
 static void add(unsigned char **p, size_t *n, const void *d, size_t len)
@@ -48,14 +51,44 @@ static void read_base(const char *name)
 	    h.headersize + (uint64_t)h.length * h.charsize > (unsigned int)n) die("not a PSF2 font with a Unicode table:", name);
 	add(&bits, &nbits, b + h.headersize, (size_t)h.length * h.charsize);
 	unsigned char *p = b + h.headersize + h.length * h.charsize, *e = b + n; int seq = 0;
-	add(&table, &ntable, p, e - p);
-	while (p < e) { // what the font has already; sequences (after 0xfe) don't count
-		uint32_t c = *p++; int k = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : 0;
-		if (c >= 0xfe) { seq = c == 0xfe; continue; }
+	uint32_t glyph = 0, low = ~0u; unsigned char u[4], end = 0xff;
+	for (unsigned char *q = p, *from = p; q < e; ) { // from: where this glyph's characters begin
+		uint32_t c = *q; int k = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : 0;
+		if (c == 0xff) { // now the lowest character is known: it keeps the glyph, and so do letters
+			unsigned char *seq0 = NULL;
+			for (unsigned char *r = from; r < q; ) {
+				if (*r == 0xfe) { seq0 = r; break; } // sequences don't count
+				c = *r++; k = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : 0; if (k) c &= 0x3f >> k;
+				while (k-- && r < q) c = c << 6 | (*r++ & 63);
+				if (c >= 0x110000) continue;
+				if (c >= 0x2190 && c != low && nstandin < sizeof(standin) / sizeof(*standin)) {
+					standin[nstandin].c = c; standin[nstandin++].glyph = glyph; continue; }
+				add(&table, &ntable, u, utf8(c, u)); have[c / 8] |= 1 << c % 8;
+			}
+			if (seq0) add(&table, &ntable, seq0, q - seq0);
+			add(&table, &ntable, &end, 1); glyph++; low = ~0u; seq = 0; from = ++q; continue;
+		}
+		q++; if (c == 0xfe) { seq = 1; continue; }
 		if (k) c &= 0x3f >> k;
-		while (k-- && p < e) c = c << 6 | (*p++ & 63);
-		if (!seq && c < 0x110000) have[c / 8] |= 1 << c % 8;
+		while (k-- && q < e) c = c << 6 | (*q++ & 63);
+		if (!seq && c < low) low = c;
 	}
+}
+// Stand-ins that no font could replace go back to the glyph they had
+static void restore(void)
+{
+	unsigned char *old = table, u[4]; size_t n = ntable, i = 0, s = 0; uint32_t glyph = 0; int back = 0;
+	table = NULL; ntable = 0;
+	while (i < n) {
+		for (; s < nstandin && standin[s].glyph == glyph; s++) {
+			uint32_t c = standin[s].c;
+			if (have[c / 8] >> c % 8 & 1) continue;
+			add(&table, &ntable, u, utf8(c, u)); have[c / 8] |= 1 << c % 8; back++;
+		}
+		size_t j = i; while (j < n && old[j] != 0xff) j++;
+		add(&table, &ntable, old + i, j - i + 1); i = j + 1; glyph++;
+	}
+	free(old); printf("%6d characters keep a similar glyph of the base font, %zu got their own\n", back, nstandin - back);
 }
 // the row below the letter H
 static int baseline(void)
@@ -230,7 +263,7 @@ int main(int argc, char **argv)
 		}
 		printf("%6d from %s\n", n, argv[i] + 5); FT_Done_Face(f);
 	}
-	h.headersize = sizeof(h);
+	restore(); h.headersize = sizeof(h);
 	if (!(out = fopen(argv[2], "wb")) || fwrite(&h, sizeof(h), 1, out) != 1 || fwrite(bits, nbits, 1, out) != 1 || fwrite(table, ntable, 1, out) != 1 || fclose(out)) die("can't write", argv[2]);
 	printf("%6u glyphs in %s, %zu KB\n", h.length, argv[2], (sizeof(h) + nbits + ntable) / 1024);
 	free(bits); free(table); FT_Done_FreeType(lib); return 0;

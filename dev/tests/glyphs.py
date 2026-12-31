@@ -104,13 +104,18 @@ def blink(kernel):
     same("blink",r[1],r[0]); return vm,"done"
 TEXTS={"unicode":"\u2500\u20ac\u0416\u2588\u2592 \x1b(0qxlk\x1b(B","missing glyph":"a\u4e00\u1234b","store":"\x1b[32m\x1b[8]\x1b[0mabc\x1b[37m\x1b[8]","combining":"\u4e2dab\u0301c\u4e2d\u200dx",
  "user map":"\x1b%@\x1b(K\x80\xe4A\x1b(B\x1b%G","direct glyphs":"\uf041\uf115\uf1ff\uf0fe","blink, bold":"\x1b[5;1;44mab\x1b[7mcd\x1b[K"}
+def phases(vm):
+    """VGA hardware blinks by itself, about twice a second: all pictures it shows."""
+    r=set()
+    for _ in range(12): r.add(vm.shot().tobytes()); time.sleep(.1)
+    return r
 def shots(kernel,vga):
     """What the letters-only tests don't reach: other characters, modes of a new tty, the font read back."""
     vm=VM(kernel,vga=vga); o={}; vm.cmd("vt",1); vm.shot(); o["boot text"]=vm.shot().tobytes(); w,h,n,d=psf512(); m=psfmap()
     if vga: w,h,d=8,16,b"".join(d[i*64:i*64+64:4] for i in range(n))   # left halves: enough to tell the glyphs apart
     for size in (256,512):
         if size==512: vm.cmd("font",1,w,h,n,data=d); vm.cmd("unimap",1,data=m)
-        for t,s in TEXTS.items(): vm.write(1,CLR); vm.write(1,s.encode("latin1") if t=="user map" else s); o[f"{t}, {size}"]=vm.shot().tobytes()
+        for t,s in TEXTS.items(): vm.write(1,CLR); vm.write(1,s.encode("latin1") if t=="user map" else s); o[f"{t}, {size}"]=phases(vm) if vga and "blink" in t else vm.shot().tobytes()
         vm.write(1,CLR+"\x1b[31mred\x1b[44mblue"); t=12+size//512; vm.cmd("vt",t); vm.write(t,CLR+"\x1b[31mred\x1b[44mblue\u2588\u0416")
         if not vga: vm.cmd("resize",t,20,50)
         o[f"new tty, {size}"]=vm.shot().tobytes(); vm.cmd("vt",1); o[f"back, {size}"]=vm.shot().tobytes()

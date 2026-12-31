@@ -5,7 +5,7 @@ foreground and background colour. Also the full 256 colours, and bright backgrou
 
 ## Install
 You need a graphics driver of the DRM kind (amdgpu, i915, xe, nouveau, ...), which nearly every PC has, and you have to build a kernel;
-the script does that for you.
+the script does that for you. Without a driver for your graphics card, `simpledrm` works too, see "By hand".
 
     git clone https://github.com/Verity-ArdentSynapse/fbcon-truecolor.git
     cd fbcon-truecolor
@@ -31,8 +31,9 @@ mathematical symbols and more scripts.
 More screenshots: [tmux and vim](docs/tmux.png), [vim](docs/vim.png).
 
 ## What the installer does
-Run it as your normal user. It is written for any distribution (tried on Arch, Alpine, Debian 13, Fedora 45 and Gentoo), asks before each change, and uses `sudo`
-or `doas` only where it is needed:
+Run it as your normal user. It is written for any distribution (tried on Arch, Debian 13, Fedora 45, Gentoo, openSUSE Tumbleweed,
+Ubuntu 26.04 and Void, in virtual machines up to the reboot into the new kernel, and in part on Alpine), asks before each change, and uses
+`sudo` or `doas` only where it is needed:
 
 1. **Kernel.** It looks for kernel sources in `/usr/src` and other usual places, takes a directory you type, or downloads Linux 7.3.10
    from kernel.org. Then it patches the source, starts from the config of your running kernel, and offers to build and install the result
@@ -51,6 +52,26 @@ old kernel. With Secure Boot you have to sign the kernel.
 **Fedora 45 and later** run the consoles with kmscon, a program that draws them without the kernel's console, so the patch doesn't show. To go
 back to the kernel's console, then reboot: `sudo systemctl disable kmsconvt@.service; sudo systemctl enable getty@.service`
 
+### NixOS
+The script doesn't install anything there. Clone this repository into `/etc/nixos`, save this as `/etc/nixos/truecolor.nix`, add it to
+`imports` in `configuration.nix`, and run `nixos-rebuild boot`, which builds the kernel. The big fonts weren't tried on NixOS.
+
+```nix
+{ pkgs, lib, ... }:
+let fbcon = ./fbcon-truecolor; in {
+  boot.kernelPackages = pkgs.linuxPackages_7_3;
+  boot.kernelPatches = [ {
+    name = "fbcon-truecolor";
+    patch = fbcon + "/patches/fbcon-truecolor.patch";
+    structuredExtraConfig.FRAMEBUFFER_CONSOLE_TRUECOLOR = lib.kernel.yes;
+  } ];
+  environment.systemPackages = [ (lib.hiPrio (pkgs.runCommand "linux-256color" { nativeBuildInputs = [ pkgs.ncurses ]; } ''
+    mkdir -p $out/share/terminfo; tic -x -e linux-256color -o $out/share/terminfo ${fbcon}/setup/linux-truecolor.ti
+  '')) ];
+  environment.loginShellInit = builtins.readFile (fbcon + "/setup/fbcon-truecolor.sh");
+}
+```
+
 ### By hand
 Apply **one** of these patches with `patch -p1` in the kernel source:
 
@@ -64,10 +85,15 @@ To upgrade from an older version, take the old one out first with the patch file
 
 Then `tic -x -e linux-256color setup/linux-truecolor.ti` as root, and copy `setup/fbcon-truecolor.sh` to `/etc/profile.d/`.
 
+No driver for your graphics card? `simpledrm` draws on the screen that the firmware set up, at that resolution. Set `CONFIG_DRM=y`,
+`CONFIG_DRM_SIMPLEDRM=y`, `CONFIG_DRM_FBDEV_EMULATION=y` and `CONFIG_SYSFB_SIMPLEFB=y`; without the last one the older `efifb` or `vesafb`
+gets the screen, and those only show 16 colours. Tried in a virtual machine with UEFI.
+
 ### Colour themes
 "Default console colors" in the kernel config sets the 16 colours the console starts with: Standard VGA (the default), Modus Vivendi,
 Catppuccin Mocha, Gruvbox Dark, Nord or Dracula. The installer asks for it. `vt.default_red`, `vt.default_grn` and `vt.default_blu` on the kernel
-command line override it.
+command line override it. Debian and Ubuntu load their own 16 colours at boot (`setvtrgb.service`, from `/etc/vtrgb`): to keep the theme,
+`sudo systemctl mask setvtrgb.service`.
 
 ### Fonts
 The colours work with any console font. Good ones to start with:

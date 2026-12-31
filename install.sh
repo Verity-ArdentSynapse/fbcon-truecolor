@@ -86,10 +86,10 @@ mk() { in_tree make -C "$TREE" $LLVM "$@"; }
 gnu_patch() { patch --version 2>/dev/null | grep -q 'GNU patch'; }
 
 packages() { # the command that installs what a build needs
-	if have apt-get; then echo "apt-get install build-essential bc bison flex libssl-dev libelf-dev cpio kmod patch xz-utils zstd curl ncurses-bin ncurses-term pkg-config zlib1g-dev"
-	elif have dnf; then echo "dnf install gcc make bc bison flex openssl-devel elfutils-libelf-devel perl cpio kmod patch xz zstd curl diffutils ncurses ncurses-term pkgconf zlib-devel"
+	if have apt-get; then echo "apt-get install build-essential bc bison flex libssl-dev libelf-dev libdw-dev cpio kmod patch xz-utils zstd curl ncurses-bin ncurses-term pkg-config zlib1g-dev"
+	elif have dnf; then echo "dnf install gcc make bc bison flex openssl-devel elfutils-libelf-devel elfutils-devel perl cpio kmod patch xz zstd curl diffutils ncurses ncurses-term pkgconf zlib-devel"
 	elif have pacman; then echo "pacman -S --needed base-devel bc openssl libelf cpio kmod patch xz zstd curl diffutils ncurses zlib"
-	elif have zypper; then echo "zypper install gcc make bc bison flex libopenssl-devel libelf-devel perl cpio kmod patch xz zstd curl ncurses-utils terminfo pkg-config zlib-devel"
+	elif have zypper; then echo "zypper install gcc make bc bison flex libopenssl-devel libelf-devel libdw-devel diffutils perl cpio kmod patch xz zstd curl ncurses-utils ncurses-devel terminfo pkg-config zlib-devel"
 	elif have apk; then echo "apk add build-base bash bc bison flex openssl-dev elfutils-dev linux-headers perl findutils diffutils cpio kmod patch xz zstd curl ncurses ncurses-terminfo pkgconf zlib-dev"
 	elif have xbps-install; then echo "xbps-install base-devel bc openssl-devel elfutils-devel perl cpio kmod patch xz zstd curl ncurses ncurses-term pkg-config zlib-devel"
 	elif have emerge; then echo "emerge --ask --noreplace sys-devel/bc sys-devel/bison sys-devel/flex dev-libs/openssl virtual/libelf app-arch/cpio sys-devel/patch app-arch/zstd net-misc/curl"
@@ -99,6 +99,7 @@ font_packages() {
 	if have apt-get; then echo "apt-get install console-setup-linux fonts-dejavu-mono fonts-noto-core libfreetype-dev zlib1g-dev pkg-config"
 	elif have dnf; then echo "dnf install terminus-fonts-console dejavu-sans-mono-fonts google-noto-sans-symbols-fonts google-noto-sans-symbols-2-fonts freetype-devel zlib-devel pkgconf"
 	elif have pacman; then echo "pacman -S --needed terminus-font ttf-dejavu noto-fonts ttf-nerd-fonts-symbols-mono freetype2 zlib pkgconf"
+	elif have zypper; then echo "zypper install terminus-bitmap-fonts dejavu-fonts google-noto-sans-symbols-fonts google-noto-sans-symbols2-fonts freetype2-devel zlib-devel pkg-config"
 	elif have apk; then echo "apk add font-terminus font-dejavu font-noto-symbols font-nerd-fonts-symbols freetype-dev zlib-dev pkgconf"
 	elif have xbps-install; then echo "xbps-install terminus-font dejavu-fonts-ttf noto-fonts-ttf freetype-devel zlib-devel pkg-config"
 	elif have emerge; then echo "emerge --ask --noreplace media-fonts/terminus-font media-fonts/dejavu media-fonts/noto media-fonts/symbols-nerd-font media-libs/freetype"
@@ -248,7 +249,7 @@ check() {
 	if grep -q 'vt\.default_red=' /proc/cmdline 2>/dev/null; then
 		warn "vt.default_red/grn/blu are on the kernel command line. They override a colour theme chosen in the kernel."; fi
 	fonts
-	find_missing gnu-patch fetch $BUILD_TOOLS
+	find_missing gnu-patch fetch $BUILD_TOOLS tic infocmp
 	if [ -z "$missing" ]; then say "  Build tools:     found"
 	else say "  Build tools:     missing:$missing"
 		p=$(packages); [ -z "$p" ] || say "    To build a kernel, install (as root): $p"; fi
@@ -283,6 +284,7 @@ postcheck() {
 	elif infocmp linux-256color >/dev/null 2>&1; then result ok "the terminal type linux-256color is installed"
 	else result FAIL "the terminal type linux-256color is missing" "Run ./install.sh terminal"; fi
 	if [ -f /etc/profile.d/fbcon-truecolor.sh ]; then result ok "the login script is installed"
+	elif [ -e /etc/NIXOS ]; then result skip "login script: on NixOS it comes from the system configuration"
 	else result FAIL "/etc/profile.d/fbcon-truecolor.sh is missing" "Run ./install.sh terminal"; fi
 	if [ $con = n ]; then result skip "TERM and COLORTERM: this is not a console. Run it again on one (Ctrl+Alt+F2)"
 	elif [ "${TERM:-}" = linux-256color ] && [ "${COLORTERM:-}" = truecolor ]; then result ok "programs are told about the colours"
@@ -428,8 +430,12 @@ choose_patch() { # sets BIG and applies the patch
 
 cfg() { in_tree "$TREE/scripts/config" --file "$TREE/.config" "$@"; }
 is_set() { grep -q "^CONFIG_$1=y" "$TREE/.config"; }
+bad_config() { # a config made here isn't kept: the next start would use it again
+	[ "$made" = n ] || in_tree rm -f "$TREE/.config" "$TREE/.config.old"
+	die "$@"
+}
 configure_tree() {
-	need $BUILD_TOOLS
+	need $BUILD_TOOLS; made=n
 	if [ -f "$TREE/.config" ]; then
 		say "Using the .config that is in the source. A copy goes to .config.before-truecolor."
 		in_tree cp -p "$TREE/.config" "$TREE/.config.before-truecolor"
@@ -437,7 +443,7 @@ configure_tree() {
 		t=$(mktemp) || exit 1
 		running_config > "$t" || { rm -f "$t"; die "found no config of the running kernel. Put a .config into $TREE and start again."; }
 		say "Starting from the config of the running kernel, $(uname -r)."
-		in_tree cp "$t" "$TREE/.config"; in_tree chmod 644 "$TREE/.config"; rm -f "$t"
+		in_tree cp "$t" "$TREE/.config"; in_tree chmod 644 "$TREE/.config"; rm -f "$t"; made=y
 	fi
 	if is_set CC_IS_CLANG && have clang && have ld.lld; then LLVM=LLVM=1; say "This config was made with clang, so clang builds it."; fi
 	# Distribution configs name key files that only the distribution has
@@ -445,6 +451,11 @@ configure_tree() {
 		k=$(sed -n "s/^CONFIG_$o=\"\(.*\)\"/\1/p" "$TREE/.config")
 		[ -z "$k" ] || [ -e "$k" ] || [ -e "$TREE/$k" ] || { cfg --set-str $o ""; say "Cleared $o: $k is not here."; }
 	done
+	# The key that signs the modules: the build makes one itself, but only under the kernel's default name
+	k=$(sed -n 's/^CONFIG_MODULE_SIG_KEY="\(.*\)"/\1/p' "$TREE/.config")
+	case $k in ''|certs/signing_key.pem|pkcs11:*) ;; *)
+		[ -e "$k" ] || [ -e "$TREE/$k" ] || { cfg --set-str MODULE_SIG_KEY certs/signing_key.pem; say "Changed MODULE_SIG_KEY: $k is not here, so the build makes a key."; };;
+	esac
 	say ""
 	say "The 16 colours the console starts with:"
 	say "  1) Standard VGA   2) Modus Vivendi   3) Catppuccin Mocha   4) Gruvbox Dark   5) Nord   6) Dracula"
@@ -461,10 +472,15 @@ configure_tree() {
 			-d SPEAKUP -d A11Y_BRAILLE_CONSOLE -e FB_GLYPH_21BIT
 	fi
 	mk -s olddefconfig || die "make olddefconfig failed."
-	is_set FRAMEBUFFER_CONSOLE_TRUECOLOR || die "CONFIG_FRAMEBUFFER_CONSOLE_TRUECOLOR can't be turned on with this config. It needs CONFIG_FRAMEBUFFER_CONSOLE."
-	is_set DRM_FBDEV_EMULATION || die "CONFIG_DRM_FBDEV_EMULATION can't be turned on with this config. It needs a DRM driver."
+	is_set FRAMEBUFFER_CONSOLE_TRUECOLOR || bad_config "CONFIG_FRAMEBUFFER_CONSOLE_TRUECOLOR can't be turned on with this config. It needs CONFIG_FRAMEBUFFER_CONSOLE."
+	if ! is_set DRM_FBDEV_EMULATION; then
+		say "This config has no DRM graphics driver, and the 24-bit colours need one. Kernels for servers and cloud images are"
+		say "often built that way. Boot your distribution's standard kernel and start this script again (Gentoo:"
+		say "sys-kernel/gentoo-kernel-bin), or put a .config with the driver of your graphics card into $TREE"
+		bad_config "CONFIG_DRM_FBDEV_EMULATION can't be turned on with this config."
+	fi
 	if [ "$BIG" = y ] && ! is_set FB_GLYPH_21BIT; then
-		die "CONFIG_FB_GLYPH_21BIT can't be turned on. Still in the way: $(grep -E '^CONFIG_(VGA_CONSOLE|MDA_CONSOLE|FB_TILEBLITTING|STI_CONSOLE|SGI_NEWPORT_CONSOLE)=' "$TREE/.config" | tr '\n' ' ')"
+		bad_config "CONFIG_FB_GLYPH_21BIT can't be turned on. Still in the way: $(grep -E '^CONFIG_(VGA_CONSOLE|MDA_CONSOLE|FB_TILEBLITTING|STI_CONSOLE|SGI_NEWPORT_CONSOLE)=' "$TREE/.config" | tr '\n' ' ')"
 	fi
 	# A name of its own, so that the new kernel doesn't replace the one that works
 	rel=$(release)
@@ -498,6 +514,24 @@ build_kernel() {
 	mk -j"$JOBS" || die "the build failed. The first line with \"error\" above says why. Start the script again to continue."
 	say "Built: $(release)"
 }
+has_initramfs() { # has_initramfs RELEASE
+	as_root sh -c 'ls /boot/init*"$1"* /boot/*/"$1"/init* /boot/efi/*/"$1"/init* /efi/*/"$1"/init* 2>/dev/null | grep -q .' sh "$1"
+}
+has_image() { # has_image RELEASE: is this kernel in /boot or on the EFI partition?
+	[ -n "$DESTDIR" ] || as_root sh -c '
+		for d in /boot /boot/efi /efi; do ls $d/*linu*-"$1" $d/kernel-"$1" $d/*/"$1"/linux $d/EFI/Linux/*"$1"*.efi; done 2>/dev/null | grep -q .' sh "$1"
+}
+boot_entry() { # boot_entry RELEASE: yes, no (GRUB without an entry) or unknown
+	[ -z "$DESTDIR" ] || { echo unknown; return; }
+	as_root sh -c '
+		for d in /boot /boot/efi /efi; do ls $d/loader/entries/*"$1"*.conf $d/EFI/Linux/*"$1"*.efi; done 2>/dev/null | grep -q . && { echo yes; exit; }
+		for f in /boot/grub/grub.cfg /boot/grub2/grub.cfg; do
+			[ -f "$f" ] || continue
+			if grep -qF -e "-$1 " "$f" || grep -qF -e "-$1.img" "$f"; then echo yes; else echo no; fi
+			exit
+		done
+		echo unknown' sh "$1"
+}
 install_kernel() {
 	rel=$(release); img=$TREE/$(mk -s --no-print-directory image_name | tail -n 1); B=$DESTDIR/boot
 	[ -f "$img" ] || die "$img is missing. Build the kernel first."
@@ -512,13 +546,15 @@ install_kernel() {
 	if is_set MODULES; then
 		as_root make -C "$TREE" $LLVM -s INSTALL_MOD_PATH="$DESTDIR" INSTALL_MOD_STRIP=1 modules_install || die "installing the modules failed."
 	fi
-	initrd=n
+	initrd=n; copy=n
 	# Not simply "make install": without a distribution's installkernel it overwrites /boot/vmlinuz
 	if [ -z "$DESTDIR" ] && [ -x /sbin/installkernel ]; then
 		as_root make -C "$TREE" $LLVM install || die "installing the kernel failed."
 	elif [ -z "$DESTDIR" ] && have kernel-install && kernel-install inspect 2>/dev/null | grep -q 'Layout: *\(bls\|uki\)'; then
 		as_root kernel-install add "$rel" "$img" || die "installing the kernel failed."
-	else
+	else copy=y; fi
+	# systemd's installkernel (Arch has it) does nothing and reports success if the boot loader is GRUB
+	if [ $copy = y ] || ! has_image "$rel"; then
 		as_root mkdir -p "$B" && as_root cp "$img" "$B/vmlinuz-$rel" && as_root cp "$TREE/System.map" "$B/System.map-$rel" &&
 			as_root cp "$TREE/.config" "$B/config-$rel" || die "copying the kernel to $B failed."
 		say "Copied to $B/vmlinuz-$rel"; initrd=y
@@ -536,9 +572,18 @@ install_kernel() {
 	fi
 	say ""
 	say "Before you reboot:"
-	say "  - See that your boot loader has an entry for $rel. This script doesn't change boot loaders. Many distributions"
-	say "    do it when a kernel is installed. Otherwise copy the entry you use now and change the kernel and initramfs in it,"
-	say "    or let the boot loader's own tool do it (GRUB: grub-mkconfig -o /boot/grub/grub.cfg, LILO: lilo)."
+	g="grub-mkconfig -o /boot/grub/grub.cfg"; [ ! -d /boot/grub2 ] || g="grub2-mkconfig -o /boot/grub2/grub.cfg"
+	case $(boot_entry "$rel") in
+	yes) say "  - Your boot loader has an entry for $rel.";;
+	no) warn "GRUB has no entry for $rel yet. Make one (as root): $g";;
+	*)	say "  - See that your boot loader has an entry for $rel. This script doesn't change boot loaders. Many distributions"
+		say "    do it when a kernel is installed. Otherwise copy the entry you use now and change the kernel and initramfs in it,"
+		say "    or let the boot loader's own tool do it (GRUB: $g, LILO: lilo).";;
+	esac
+	if [ -z "$DESTDIR" ] && has_initramfs "$(uname -r)" && ! has_initramfs "$rel"; then
+		warn "Your current kernel has an initramfs in /boot, but $rel has none. Make one, or it may not find its disk."
+		! have emerge || say "    Gentoo: set USE=dracut for sys-kernel/installkernel, then install the kernel again."; fi
+	say "  - Boot menus usually start the highest version. If that isn't $rel, pick it in the menu (GRUB: under Advanced options)."
 	say "  - Keep the entry of your current kernel, $(uname -r), to have a way back."
 	if secure_boot; then say "  - Secure Boot is on: sign the kernel, or it won't start."; fi
 }
@@ -712,6 +757,10 @@ done
 case $JOBS in ''|*[!0-9]*) die "--jobs needs a number.";; esac
 case $WORK in /*) ;; *) WORK=$PWD/$WORK;; esac
 [ "$(uname -s)" = Linux ] || die "this is only for Linux."
+case $step in ''|kernel|terminal|setfont|font)
+	if [ -z "$DESTDIR" ] && [ -e /etc/NIXOS ]; then
+		die "NixOS takes its kernel and its files from the system configuration, so this script can't install them. \"NixOS\" in README.md has what to add there."; fi;;
+esac
 
 case $step in
 	check) check;;

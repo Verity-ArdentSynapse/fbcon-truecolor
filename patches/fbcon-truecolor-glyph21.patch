@@ -22,6 +22,9 @@ Changed here on 2026-12-30 and 2026-12-31 (by Verity-ArdentSynapse, with Claude)
 - U+F000 to U+F1FF are glyph numbers again, but only for characters that the font lacks.
 - dummycon with deferred takeover, and writing characters to /dev/vcs over glyphs above 255, with 32-bit cells.
 - Limits for the size of fonts (16 MB) and Unicode maps; the new ioctls also work for 32-bit programs.
+- The maps from glyphs back to characters were freed while a screen reader could still read them. They are now
+  replaced as a whole and freed after an RCU grace period. The same goes for the Unicode map that holds them, which
+  has this problem in the kernel without the patch too.
 - Kconfig: not together with console rotation, tile blitting or the VGA, MDA, STI and Newport text consoles, which
   still use 16-bit cells.
 
@@ -133,7 +136,7 @@ SOFTWARE.
  	__fill_var(&info->var, info, fb);
 --- a/drivers/tty/vt/consolemap.c
 +++ b/drivers/tty/vt/consolemap.c
-@@ -34,11 +34,11 @@
+@@ -34,11 +34,13 @@
  #include <linux/tty.h>
  #include <linux/uaccess.h>
  #include <linux/console.h>
@@ -141,13 +144,15 @@ SOFTWARE.
  #include <linux/vt_kern.h>
 +#include <linux/consolemap.h>
  #include <linux/string.h>
++#include <linux/rcupdate.h>
++#include <linux/overflow.h>
  
 -static unsigned short translations[][E_TABSZ] = {
 +static u1632 translations[][E_TABSZ] = {
    /* 8-bit Latin-1 mapped to Unicode -- trivial mapping */
    [LAT1_MAP] = {
      0x0000, 0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0006, 0x0007,
-@@ -184,66 +184,80 @@ static unsigned short translations[][E_T
+@@ -184,107 +186,154 @@ static unsigned short translations[][E_T
  /* The standard kernel character-to-font mappings are not invertible
     -- this is just a best effort. */
  
@@ -188,6 +193,23 @@ SOFTWARE.
  				 FIELD_PREP(UNI_ROW_BITS, (row)) | \
  				 FIELD_PREP(UNI_GLYPH_BITS, (glyph)))
  
++/*
++ * Inverse maps, from glyph to character. Screen readers look characters up
++ * without the console lock, so a map isn't changed once it is in use: a new
++ * one replaces it, and the old one is freed after a grace period.
++ */
++struct inverse_transl {
++	struct rcu_head	rcu;
++	u32		count;
++	unsigned char	ch[];
++};
++
++struct inverse_unicode {
++	struct rcu_head	rcu;
++	u32		count;
++	u1632		ch[];
++};
++
  /**
   * struct uni_pagedict - unicode directory
   *
@@ -198,6 +220,7 @@ SOFTWARE.
   * @sum: checksum
   * @inverse_translations: best-effort inverse mapping
   * @inverse_trans_unicode: best-effort inverse mapping to unicode
++ * @rcu: for readers without the console lock, see inverse_translate()
   */
  struct uni_pagedict {
 -	u16		**uni_pgdir[UNI_DIRS];
@@ -205,9 +228,11 @@ SOFTWARE.
 +	u32		count;
  	unsigned long	refcount;
  	unsigned long	sum;
- 	unsigned char	*inverse_translations[LAST_MAP + 1];
+-	unsigned char	*inverse_translations[LAST_MAP + 1];
 -	u16		*inverse_trans_unicode;
-+	u1632		*inverse_trans_unicode;
++	struct inverse_transl __rcu *inverse_translations[LAST_MAP + 1];
++	struct inverse_unicode __rcu *inverse_trans_unicode;
++	struct rcu_head	rcu;
  };
  
  static struct uni_pagedict *dflt;
@@ -217,12 +242,13 @@ SOFTWARE.
 +			       enum translation_map m)
  {
 -	unsigned short *t = translations[m];
+-	unsigned char *inv;
 +	u1632 *t = translations[m];
- 	unsigned char *inv;
++	struct inverse_transl *inv, *old;
  
  	if (!dict)
  		return;
- 	inv = dict->inverse_translations[m];
+-	inv = dict->inverse_translations[m];
  
 -	if (!inv) {
 -		inv = dict->inverse_translations[m] = kmalloc(MAX_GLYPH,
@@ -231,32 +257,38 @@ SOFTWARE.
 -			return;
 -	}
 -	memset(inv, 0, MAX_GLYPH);
-+	kvfree(inv);
-+	inv = dict->inverse_translations[m] =
-+		kvzalloc(dict->count, GFP_KERNEL);
++	inv = kvzalloc(struct_size(inv, ch, dict->count), GFP_KERNEL);
 +	if (!inv)
 +		return;
++	inv->count = dict->count;
  
  	for (unsigned int ch = 0; ch < ARRAY_SIZE(translations[m]); ch++) {
  		int glyph = conv_uni_to_pc(conp, t[ch]);
 -		if (glyph >= 0 && glyph < MAX_GLYPH && inv[glyph] < 32) {
-+		if (glyph >= 0 && glyph < dict->count && inv[glyph] < 32) {
++		if (glyph >= 0 && glyph < inv->count && inv->ch[glyph] < 32) {
  			/* prefer '-' above SHY etc. */
- 			inv[glyph] = ch;
+-			inv[glyph] = ch;
++			inv->ch[glyph] = ch;
  		}
-@@ -252,39 +266,47 @@ static void set_inverse_transl(struct vc
+ 	}
++
++	old = rcu_replace_pointer(dict->inverse_translations[m], inv,
++				  is_console_locked());
++	if (old)
++		kvfree_rcu(old, rcu);
+ }
  
  static void set_inverse_trans_unicode(struct uni_pagedict *dict)
  {
 -	unsigned int d, r, g;
 -	u16 *inv;
 +	unsigned int p, d, r, g;
-+	u1632 *inv;
++	struct inverse_unicode *inv, *old;
  
  	if (!dict)
  		return;
  
- 	inv = dict->inverse_trans_unicode;
+-	inv = dict->inverse_trans_unicode;
 -	if (!inv) {
 -		inv = dict->inverse_trans_unicode = kmalloc_array(MAX_GLYPH,
 -				sizeof(*inv), GFP_KERNEL);
@@ -264,11 +296,10 @@ SOFTWARE.
 -			return;
 -	}
 -	memset(inv, 0, MAX_GLYPH * sizeof(*inv));
-+	kvfree(inv);
-+	inv = dict->inverse_trans_unicode =
-+		kvcalloc(dict->count, sizeof(*inv), GFP_KERNEL);
++	inv = kvzalloc(struct_size(inv, ch, dict->count), GFP_KERNEL);
 +	if (!inv)
 +		return;
++	inv->count = dict->count;
  
 -	for (d = 0; d < UNI_DIRS; d++) {
 -		u16 **dir = dict->uni_pgdir[d];
@@ -298,13 +329,18 @@ SOFTWARE.
 +				for (g = 0; g < UNI_ROW_GLYPHS; g++) {
 +					u1632 glyph = row[g];
 +
-+					if (glyph < dict->count &&
-+					    inv[glyph] < 32)
-+						inv[glyph] = UNI(p, d, r, g);
++					if (glyph < inv->count &&
++					    inv->ch[glyph] < 32)
++						inv->ch[glyph] = UNI(p, d, r, g);
 +				}
  			}
  		}
  	}
++
++	old = rcu_replace_pointer(dict->inverse_trans_unicode, inv,
++				  is_console_locked());
++	if (old)
++		kvfree_rcu(old, rcu);
  }
  
 -unsigned short *set_translate(enum translation_map m, struct vc_data *vc)
@@ -312,7 +348,7 @@ SOFTWARE.
  {
  	inv_translate[vc->vc_num] = m;
  	return translations[m];
-@@ -297,18 +319,19 @@ unsigned short *set_translate(enum trans
+@@ -297,30 +346,35 @@ unsigned short *set_translate(enum trans
   *    was active.
   * Still, it is now possible to a certain extent to cut and paste non-ASCII.
   */
@@ -320,23 +356,46 @@ SOFTWARE.
 +u1632 inverse_translate(const struct vc_data *conp, u1632 glyph,
 +			bool use_unicode)
  {
- 	struct uni_pagedict *p;
- 	enum translation_map m;
+-	struct uni_pagedict *p;
+-	enum translation_map m;
++	const struct inverse_unicode *uni;
++	const struct inverse_transl *transl;
++	const struct uni_pagedict *p;
  
 -	if (glyph >= MAX_GLYPH)
 -		return 0;
--
- 	p = *conp->uni_pagedict_loc;
++	guard(rcu)();
+ 
+-	p = *conp->uni_pagedict_loc;
++	p = READ_ONCE(*conp->uni_pagedict_loc);
  	if (!p)
  		return glyph;
  
-+	if (glyph >= p->count)
++	if (glyph >= READ_ONCE(p->count))
 +		return 0;
 +
  	if (use_unicode) {
- 		if (!p->inverse_trans_unicode)
+-		if (!p->inverse_trans_unicode)
++		uni = rcu_dereference(p->inverse_trans_unicode);
++		if (!uni)
  			return glyph;
-@@ -362,7 +385,8 @@ int con_set_trans_old(unsigned char __us
+ 
+-		return p->inverse_trans_unicode[glyph];
++		return glyph < uni->count ? uni->ch[glyph] : 0;
+ 	}
+ 
+-	m = inv_translate[conp->vc_num];
+-	if (!p->inverse_translations[m])
++	transl = rcu_dereference(p->inverse_translations[inv_translate[conp->vc_num]]);
++	if (!transl)
+ 		return glyph;
+ 
+-	return p->inverse_translations[m][glyph];
++	return glyph < transl->count ? transl->ch[glyph] : 0;
+ }
+ EXPORT_SYMBOL_GPL(inverse_translate);
+ 
+@@ -362,7 +416,8 @@ int con_set_trans_old(unsigned char __us
  	}
  
  	guard(console_lock)();
@@ -346,7 +405,7 @@ SOFTWARE.
  	update_user_maps();
  
  	return 0;
-@@ -371,7 +395,7 @@ int con_set_trans_old(unsigned char __us
+@@ -371,7 +426,7 @@ int con_set_trans_old(unsigned char __us
  int con_get_trans_old(unsigned char __user * arg)
  {
  	int i, ch;
@@ -355,7 +414,7 @@ SOFTWARE.
  	unsigned char outbuf[E_TABSZ];
  
  	scoped_guard(console_lock)
-@@ -386,12 +410,14 @@ int con_get_trans_old(unsigned char __us
+@@ -386,12 +441,14 @@ int con_get_trans_old(unsigned char __us
  int con_set_trans_new(ushort __user * arg)
  {
  	unsigned short inbuf[E_TABSZ];
@@ -371,7 +430,7 @@ SOFTWARE.
  	update_user_maps();
  
  	return 0;
-@@ -400,9 +426,11 @@ int con_set_trans_new(ushort __user * ar
+@@ -400,9 +457,11 @@ int con_set_trans_new(ushort __user * ar
  int con_get_trans_new(ushort __user * arg)
  {
  	unsigned short outbuf[E_TABSZ];
@@ -384,7 +443,7 @@ SOFTWARE.
  
  	return copy_to_user(arg, outbuf, sizeof(outbuf)) ? -EFAULT : 0;
  }
-@@ -410,39 +438,46 @@ int con_get_trans_new(ushort __user * ar
+@@ -410,40 +469,53 @@ int con_get_trans_new(ushort __user * ar
  /*
   * Unicode -> current font conversion
   *
@@ -403,6 +462,8 @@ SOFTWARE.
  static void con_release_unimap(struct uni_pagedict *dict)
  {
 -	unsigned int d, r;
++	struct inverse_transl *transl;
++	struct inverse_unicode *uni;
 +	unsigned int p, d, r;
  
  	if (dict == dflt)
@@ -437,16 +498,30 @@ SOFTWARE.
  
  	for (r = 0; r < ARRAY_SIZE(dict->inverse_translations); r++) {
 -		kfree(dict->inverse_translations[r]);
-+		kvfree(dict->inverse_translations[r]);
- 		dict->inverse_translations[r] = NULL;
+-		dict->inverse_translations[r] = NULL;
++		transl = rcu_replace_pointer(dict->inverse_translations[r], NULL,
++					     is_console_locked());
++		if (transl)
++			kvfree_rcu(transl, rcu);
  	}
  
 -	kfree(dict->inverse_trans_unicode);
-+	kvfree(dict->inverse_trans_unicode);
- 	dict->inverse_trans_unicode = NULL;
+-	dict->inverse_trans_unicode = NULL;
++	uni = rcu_replace_pointer(dict->inverse_trans_unicode, NULL,
++				  is_console_locked());
++	if (uni)
++		kvfree_rcu(uni, rcu);
  }
  
-@@ -464,7 +499,7 @@ void con_free_unimap(struct vc_data *vc)
+ /* Caller must hold the console lock */
+@@ -458,13 +530,13 @@ void con_free_unimap(struct vc_data *vc)
+ 	if (--p->refcount)
+ 		return;
+ 	con_release_unimap(p);
+-	kfree(p);
++	kfree_rcu(p, rcu);
+ }
+ 
  static int con_unify_unimap(struct vc_data *conp, struct uni_pagedict *dict1)
  {
  	struct uni_pagedict *dict2;
@@ -455,7 +530,7 @@ SOFTWARE.
  
  	for (cons = 0; cons < MAX_NR_CONSOLES; cons++) {
  		if (!vc_cons_allocated(cons))
-@@ -472,26 +507,39 @@ static int con_unify_unimap(struct vc_da
+@@ -472,30 +544,43 @@ static int con_unify_unimap(struct vc_da
  		dict2 = *vc_cons[cons].d->uni_pagedict_loc;
  		if (!dict2 || dict2 == dict1 || dict2->sum != dict1->sum)
  			continue;
@@ -507,7 +582,12 @@ SOFTWARE.
  			dict2->refcount++;
  			*conp->uni_pagedict_loc = dict2;
  			con_release_unimap(dict1);
-@@ -503,15 +551,24 @@ static int con_unify_unimap(struct vc_da
+-			kfree(dict1);
++			kfree_rcu(dict1, rcu);
+ 			return 1;
+ 		}
+ 	}
+@@ -503,15 +588,24 @@ static int con_unify_unimap(struct vc_da
  }
  
  static int
@@ -536,7 +616,7 @@ SOFTWARE.
  				GFP_KERNEL);
  		if (!dir)
  			return -ENOMEM;
-@@ -529,6 +586,8 @@ con_insert_unipair(struct uni_pagedict *
+@@ -529,6 +623,8 @@ con_insert_unipair(struct uni_pagedict *
  	}
  
  	row[UNI_GLYPH(unicode)] = fontpos;
@@ -545,7 +625,7 @@ SOFTWARE.
  
  	p->sum += (fontpos << 20U) + unicode;
  
-@@ -561,6 +620,7 @@ static int con_do_clear_unimap(struct vc
+@@ -561,6 +657,7 @@ static int con_do_clear_unimap(struct vc
  		return con_allocate_new(vc);
  
  	old->sum = 0;
@@ -553,7 +633,7 @@ SOFTWARE.
  	con_release_unimap(old);
  
  	return 0;
-@@ -573,12 +633,12 @@ int con_clear_unimap(struct vc_data *vc)
+@@ -573,12 +670,12 @@ int con_clear_unimap(struct vc_data *vc)
  }
  
  static struct uni_pagedict *con_unshare_unimap(struct vc_data *vc,
@@ -569,7 +649,7 @@ SOFTWARE.
  
  	ret = con_allocate_new(vc);
  	if (ret)
-@@ -587,63 +647,70 @@ static struct uni_pagedict *con_unshare_
+@@ -587,63 +684,70 @@ static struct uni_pagedict *con_unshare_
  	new = *vc->uni_pagedict_loc;
  
  	/*
@@ -640,7 +720,7 @@ SOFTWARE.
 +						old->refcount++;
 +						*vc->uni_pagedict_loc = old;
 +						con_release_unimap(new);
-+						kfree(new);
++						kfree_rcu(new, rcu);
 +						return ERR_PTR(ret);
 +					}
  				}
@@ -672,7 +752,7 @@ SOFTWARE.
  	/* Save original vc_unipagdir_loc in case we allocate a new one */
  	dict = *vc->uni_pagedict_loc;
  	if (!dict)
-@@ -660,7 +727,8 @@ int con_set_unimap(struct vc_data *vc, u
+@@ -660,7 +764,8 @@ int con_set_unimap(struct vc_data *vc, u
  	/*
  	 * Insert user specified unicode pairs into new table.
  	 */
@@ -682,7 +762,16 @@ SOFTWARE.
  		int err1 = con_insert_unipair(dict, plist->unicode, plist->fontpos);
  		if (err1)
  			err = err1;
-@@ -769,55 +837,70 @@ EXPORT_SYMBOL(con_copy_unimap);
+@@ -706,7 +811,7 @@ int con_set_default_unimap(struct vc_dat
+ 		*vc->uni_pagedict_loc = dflt;
+ 		if (dict && !--dict->refcount) {
+ 			con_release_unimap(dict);
+-			kfree(dict);
++			kfree_rcu(dict, rcu);
+ 		}
+ 		return 0;
+ 	}
+@@ -769,55 +874,70 @@ EXPORT_SYMBOL(con_copy_unimap);
   *	Read the console unicode data for this console. Called from the ioctl
   *	handlers.
   */
@@ -784,7 +873,7 @@ SOFTWARE.
  }
  
  /*
-@@ -850,38 +933,54 @@ int conv_uni_to_8bit(u32 uni)
+@@ -850,38 +970,54 @@ int conv_uni_to_8bit(u32 uni)
  int conv_uni_to_pc(struct vc_data *conp, long ucs)
  {
  	struct uni_pagedict *dict;
@@ -848,7 +937,7 @@ SOFTWARE.
  }
  
  /*
-@@ -898,4 +997,3 @@ console_map_init(void)
+@@ -898,4 +1034,3 @@ console_map_init(void)
  		if (vc_cons_allocated(i) && !*vc_cons[i].d->uni_pagedict_loc)
  			con_set_default_unimap(vc_cons[i].d);
  }
