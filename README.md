@@ -3,6 +3,25 @@
 A patch for Linux 7.3.10 that gives the native console (fbcon on DRM) real 24-bit colours: every character has its own
 foreground and background colour. Also the full 256 colours, and bright backgrounds with 512-glyph fonts.
 
+## Install
+You need a graphics driver of the DRM kind (amdgpu, i915, xe, nouveau, ...), which nearly every PC has, and you have to build a kernel;
+the script does that for you.
+
+    git clone https://github.com/Verity-ArdentSynapse/fbcon-truecolor.git
+    cd fbcon-truecolor
+    ./install.sh check        # 1. is this system ready? Changes nothing
+    ./install.sh              # 2. patch, build and install, one question at a time
+
+Then see that your boot loader has an entry for the new kernel, keep the old one, and reboot. Log in on a console (Ctrl+Alt+F2):
+
+    ./install.sh postcheck    # 3. did it all work? If not, it says what to do. Changes nothing
+    sh tests/colors.sh        # a colour chart: the gradients must be smooth
+    python3 tests/console-test.py    # optional: shows screens and asks you if they look right
+
+`./install.sh --help` lists the single steps and options. `./install.sh remove` deletes the installed files and takes the patch out of the
+source; delete the kernel yourself. If the screen has problems, `fbcon=truecolor:off` on the kernel command line turns the colours off.
+
+## What it looks like
 ![Colour chart, unpatched kernel above, patched below](docs/chart.png)
 
 With the second patch in `patches/`, the console can also have fonts with thousands of glyphs instead of 512: icons, Braille,
@@ -12,13 +31,9 @@ mathematical symbols and more scripts.
 
 More screenshots: [tmux and vim](docs/tmux.png), [vim](docs/vim.png).
 
-## Install
-You need a graphics driver of the DRM kind (amdgpu, i915, xe, nouveau, ...), which nearly every PC has, and you have to build a kernel.
-
-    ./install.sh check     # only looks at your system
-    ./install.sh           # goes through all steps
-
-Run it as your normal user. It is written for any distribution (tried on Arch, Alpine and Gentoo), asks before each change, and uses `sudo` or `doas` only where it is needed:
+## What the installer does
+Run it as your normal user. It is written for any distribution (tried on Arch, Alpine and Gentoo), asks before each change, and uses `sudo`
+or `doas` only where it is needed:
 
 1. **Kernel.** It looks for kernel sources in `/usr/src` and other usual places, takes a directory you type, or downloads Linux 7.3.10
    from kernel.org. Then it patches the source, starts from the config of your running kernel, and offers to build and install the result
@@ -33,15 +48,6 @@ Run it as your normal user. It is written for any distribution (tried on Arch, A
 **The boot loader is up to you.** The script never changes its configuration. Many distributions add an entry when a kernel is installed;
 otherwise copy your current entry (GRUB, systemd-boot, LILO, rEFInd, Limine, ...) and change the kernel and initramfs in it. Keep the entry of the
 old kernel. With Secure Boot you have to sign the kernel.
-
-After the reboot, on a console (Ctrl+Alt+F2):
-
-    ./install.sh postcheck                     # did everything work? If not, it says what to do
-    sh tests/colors.sh                         # a colour chart
-    python3 tests/console-test.py              # optional: shows screens and asks you if they look right
-
-`./install.sh remove` takes everything out again. If the screen has problems, `fbcon=truecolor:off` on the kernel command line turns the
-colours off.
 
 ### By hand
 Apply **one** of these patches with `patch -p1` in the kernel source:
