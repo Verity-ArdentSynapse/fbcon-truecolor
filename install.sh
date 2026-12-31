@@ -86,13 +86,13 @@ mk() { in_tree make -C "$TREE" $LLVM "$@"; }
 gnu_patch() { patch --version 2>/dev/null | grep -q 'GNU patch'; }
 
 packages() { # the command that installs what a build needs
-	if have apt-get; then echo "apt-get install build-essential bc bison flex libssl-dev libelf-dev cpio kmod patch xz-utils curl ncurses-bin ncurses-term pkg-config zlib1g-dev"
-	elif have dnf; then echo "dnf install gcc make bc bison flex openssl-devel elfutils-libelf-devel perl cpio kmod patch xz curl diffutils ncurses ncurses-term pkgconf zlib-devel"
-	elif have pacman; then echo "pacman -S --needed base-devel bc openssl libelf cpio kmod patch xz curl diffutils ncurses zlib"
-	elif have zypper; then echo "zypper install gcc make bc bison flex libopenssl-devel libelf-devel perl cpio kmod patch xz curl ncurses-utils terminfo pkg-config zlib-devel"
-	elif have apk; then echo "apk add build-base bash bc bison flex openssl-dev elfutils-dev linux-headers perl findutils diffutils cpio kmod patch xz curl ncurses ncurses-terminfo pkgconf zlib-dev"
-	elif have xbps-install; then echo "xbps-install base-devel bc openssl-devel elfutils-devel perl cpio kmod patch xz curl ncurses ncurses-term pkg-config zlib-devel"
-	elif have emerge; then echo "emerge --ask --noreplace sys-devel/bc sys-devel/bison sys-devel/flex dev-libs/openssl virtual/libelf app-arch/cpio sys-devel/patch net-misc/curl"
+	if have apt-get; then echo "apt-get install build-essential bc bison flex libssl-dev libelf-dev cpio kmod patch xz-utils zstd curl ncurses-bin ncurses-term pkg-config zlib1g-dev"
+	elif have dnf; then echo "dnf install gcc make bc bison flex openssl-devel elfutils-libelf-devel perl cpio kmod patch xz zstd curl diffutils ncurses ncurses-term pkgconf zlib-devel"
+	elif have pacman; then echo "pacman -S --needed base-devel bc openssl libelf cpio kmod patch xz zstd curl diffutils ncurses zlib"
+	elif have zypper; then echo "zypper install gcc make bc bison flex libopenssl-devel libelf-devel perl cpio kmod patch xz zstd curl ncurses-utils terminfo pkg-config zlib-devel"
+	elif have apk; then echo "apk add build-base bash bc bison flex openssl-dev elfutils-dev linux-headers perl findutils diffutils cpio kmod patch xz zstd curl ncurses ncurses-terminfo pkgconf zlib-dev"
+	elif have xbps-install; then echo "xbps-install base-devel bc openssl-devel elfutils-devel perl cpio kmod patch xz zstd curl ncurses ncurses-term pkg-config zlib-devel"
+	elif have emerge; then echo "emerge --ask --noreplace sys-devel/bc sys-devel/bison sys-devel/flex dev-libs/openssl virtual/libelf app-arch/cpio sys-devel/patch app-arch/zstd net-misc/curl"
 	fi
 }
 font_packages() {
@@ -105,7 +105,8 @@ font_packages() {
 	else echo "(your package manager) Terminus for the console, DejaVu Sans Mono, Noto Sans Symbols and Symbols 2, FreeType with headers"
 	fi
 }
-need() { # need TOOL...: stop with a useful message if one is missing
+BUILD_TOOLS="make cc flex bison bc perl"
+find_missing() { # find_missing TOOL...: sets $missing
 	missing=
 	for t in "$@"; do
 		case $t in
@@ -115,6 +116,9 @@ need() { # need TOOL...: stop with a useful message if one is missing
 			*) have "$t" || missing="$missing $t";;
 		esac
 	done
+}
+need() { # need TOOL...: stop with a useful message if one is missing
+	find_missing "$@"
 	[ -z "$missing" ] && return 0
 	warn "Missing:$missing"
 	p=$(packages); [ -n "$p" ] && say "  This installs what is needed, as root:" && say "    $p"
@@ -166,6 +170,15 @@ secure_boot() {
 	return 1
 }
 has_colours() { [ "$(cat /sys/class/graphics/fbcon/truecolor 2>/dev/null)" = 1 ]; }
+# kmscon draws the consoles itself, without fbcon (Fedora does this since 45)
+has_kmscon() {
+	for l in /etc/systemd/system/autovt@.service /usr/lib/systemd/system/autovt@.service; do
+		[ -L "$l" ] || continue
+		case $(readlink "$l") in *kmscon*) return 0;; *) return 1;; esac
+	done
+	return 1
+}
+KMSCON_OFF="sudo systemctl disable kmsconvt@.service; sudo systemctl enable getty@.service"
 has_big_fonts() { running_config 2>/dev/null | grep -q '^CONFIG_FB_GLYPH_21BIT=y'; }
 setfont_patched() { f=$(command -v setfont 2>/dev/null) && grep -q PIO_UNIMAP21 "$f" 2>/dev/null; }
 
@@ -226,11 +239,19 @@ check() {
 	elif have setfont; then say "  setfont:         up to 512 glyphs"
 	else say "  setfont:         not found"; fi
 	if secure_boot; then warn "Secure Boot is on. A kernel you build yourself starts only if you sign it or turn Secure Boot off."; fi
+	if has_kmscon; then
+		warn "Your consoles are run by kmscon, not by the kernel, so nothing of this patch shows on them. To go back to the"
+		say "    kernel's console, then reboot: $KMSCON_OFF"
+	fi
 	m=$(awk '$NF ~ /^\(.*O.*\)$/ {printf "%s ", $1}' /proc/modules 2>/dev/null)
 	[ -z "$m" ] || warn "Modules from outside the kernel: ${m}- they must be built again for the new kernel."
 	if grep -q 'vt\.default_red=' /proc/cmdline 2>/dev/null; then
 		warn "vt.default_red/grn/blu are on the kernel command line. They override a colour theme chosen in the kernel."; fi
 	fonts
+	find_missing gnu-patch fetch $BUILD_TOOLS
+	if [ -z "$missing" ]; then say "  Build tools:     found"
+	else say "  Build tools:     missing:$missing"
+		p=$(packages); [ -z "$p" ] || say "    To build a kernel, install (as root): $p"; fi
 	say "  Kernel sources:"
 	n=0
 	l=$(find_sources)
@@ -253,9 +274,11 @@ postcheck() {
 	elif printf '%s\n' "$c" | grep -q '^CONFIG_FRAMEBUFFER_CONSOLE_TRUECOLOR=y'; then
 		result FAIL "this kernel has the patch, but the colours are off" "See that a DRM graphics driver is loaded, and that fbcon=truecolor:off is not in /proc/cmdline."
 	else
-		o=$(ls -d /lib/modules/*-truecolor 2>/dev/null | sed 's,.*/,,' | tr '\n' ' ')
+		o=$(grep -ls '^CONFIG_FRAMEBUFFER_CONSOLE_TRUECOLOR=y' /boot/config-* /lib/modules/*/config 2>/dev/null |
+			sed 's,^/boot/config-,,; s,^/lib/modules/\(.*\)/config$,\1,' | sort -u | tr '\n' ' ')
 		result FAIL "the running kernel, $(uname -r), doesn't have the patch" "${o:+Installed, but not running: $o- }Choose the new kernel in the boot loader. If it isn't there, add an entry."
 	fi
+	if has_kmscon; then result FAIL "your consoles are run by kmscon, not by the kernel, so the patch doesn't show" "Go back to the kernel's console, then reboot: $KMSCON_OFF"; fi
 	if ! have infocmp; then result skip "terminal type: infocmp is missing"
 	elif infocmp linux-256color >/dev/null 2>&1; then result ok "the terminal type linux-256color is installed"
 	else result FAIL "the terminal type linux-256color is missing" "Run ./install.sh terminal"; fi
@@ -326,7 +349,8 @@ unpack() { # unpack ARCHIVE DIR: DIR appears only when it is complete
 	mv "$2.part"/* "$2" && rmdir "$2.part"
 }
 download_kernel() {
-	free=$(df -Pk "$(dirname "$WORK")" 2>/dev/null | awk 'NR==2{print int($4/1048576)}')
+	d=$WORK; while [ ! -d "$d" ]; do d=$(dirname "$d"); done
+	free=$(df -Pk "$d" 2>/dev/null | awk 'NR==2{print int($4/1048576)}')
 	say "It needs 2 GB unpacked in $WORK, and up to 30 GB to build with a distribution's config (free: ${free:-?} GB)."
 	mkdir -p "$WORK" || die "can't create $WORK"
 	fetch "$KURL" "$KSUM" "$WORK/linux-$KVER.tar.xz"
@@ -405,7 +429,7 @@ choose_patch() { # sets BIG and applies the patch
 cfg() { in_tree "$TREE/scripts/config" --file "$TREE/.config" "$@"; }
 is_set() { grep -q "^CONFIG_$1=y" "$TREE/.config"; }
 configure_tree() {
-	need make cc flex bison bc perl
+	need $BUILD_TOOLS
 	if [ -f "$TREE/.config" ]; then
 		say "Using the .config that is in the source. A copy goes to .config.before-truecolor."
 		in_tree cp -p "$TREE/.config" "$TREE/.config.before-truecolor"
@@ -457,7 +481,17 @@ configure_tree() {
 }
 release() { mk -s --no-print-directory kernelrelease 2>/dev/null | tail -n 1; }
 
+can_compress() { # does the program work that this config compresses the kernel with?
+	for c in ZSTD:zstd XZ:xz LZ4:lz4 GZIP:gzip; do
+		is_set "KERNEL_${c%%:*}" || continue
+		c=${c#*:}; echo test | "$c" -c >/dev/null 2>&1 && continue
+		warn "This config compresses the kernel with $c, and $c is missing or doesn't work:"
+		echo test | "$c" -c 2>&1 >/dev/null | sed 's/^/      /'
+		die "install $c, or update it if it is there (its library can be newer than the program), and start again."
+	done
+}
 build_kernel() {
+	can_compress
 	free=$(df -Pk "$TREE" | awk 'NR==2{print int($4/1048576)}')
 	if [ "$free" -lt 30 ]; then warn "Only $free GB free here. A distribution's config can need up to 30 GB, a small one 2 to 5 GB."; fi
 	say "Building with $JOBS jobs. With a distribution's config this can take from minutes to hours."
@@ -476,7 +510,7 @@ install_kernel() {
 		yes "A kernel with the name $rel is already installed. Replace it?" n || return 1
 	fi
 	if is_set MODULES; then
-		as_root make -C "$TREE" $LLVM -s INSTALL_MOD_PATH="$DESTDIR" modules_install || die "installing the modules failed."
+		as_root make -C "$TREE" $LLVM -s INSTALL_MOD_PATH="$DESTDIR" INSTALL_MOD_STRIP=1 modules_install || die "installing the modules failed."
 	fi
 	initrd=n
 	# Not simply "make install": without a distribution's installkernel it overwrites /boot/vmlinuz

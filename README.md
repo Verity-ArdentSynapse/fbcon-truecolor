@@ -31,7 +31,7 @@ mathematical symbols and more scripts.
 More screenshots: [tmux and vim](docs/tmux.png), [vim](docs/vim.png).
 
 ## What the installer does
-Run it as your normal user. It is written for any distribution (tried on Arch, Alpine and Gentoo), asks before each change, and uses `sudo`
+Run it as your normal user. It is written for any distribution (tried on Arch, Alpine, Debian 13, Fedora 45 and Gentoo), asks before each change, and uses `sudo`
 or `doas` only where it is needed:
 
 1. **Kernel.** It looks for kernel sources in `/usr/src` and other usual places, takes a directory you type, or downloads Linux 7.3.10
@@ -47,6 +47,9 @@ or `doas` only where it is needed:
 **The boot loader is up to you.** The script never changes its configuration. Many distributions add an entry when a kernel is installed;
 otherwise copy your current entry (GRUB, systemd-boot, LILO, rEFInd, Limine, ...) and change the kernel and initramfs in it. Keep the entry of the
 old kernel. With Secure Boot you have to sign the kernel.
+
+**Fedora 45 and later** run the consoles with kmscon, a program that draws them without the kernel's console, so the patch doesn't show. To go
+back to the kernel's console, then reboot: `sudo systemctl disable kmsconvt@.service; sudo systemctl enable getty@.service`
 
 ### By hand
 Apply **one** of these patches with `patch -p1` in the kernel source:
