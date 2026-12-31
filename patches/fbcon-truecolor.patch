@@ -1,3 +1,6 @@
+24-bit colors for the framebuffer console (CONFIG_FRAMEBUFFER_CONSOLE_TRUECOLOR), for Linux 7.3.10.
+License: GPL-2.0, like the Linux kernel, which this is a derived work of.
+
 diff --git a/Documentation/fb/fbcon.rst b/Documentation/fb/fbcon.rst
 index a98a5cb..8f1af49 100644
 --- a/Documentation/fb/fbcon.rst

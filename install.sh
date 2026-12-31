@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
 # Install fbcon-truecolor on any Linux distribution. Plain POSIX sh. Run it as your normal user: it asks before every
 # change and uses sudo or doas only for the steps that need it. See ./install.sh --help.
 set -u
