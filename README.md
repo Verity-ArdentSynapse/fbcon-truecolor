@@ -124,7 +124,7 @@ Optional, to copy from `setup/`. They are examples: take what you like.
 1. Kernel: `fbcon-truecolor-glyph21.patch` with `CONFIG_FB_GLYPH_21BIT=y`. The option is hidden while one of these is on, because they
    only know the old 16-bit cells: `VGA_CONSOLE` (to turn it off, set `CONFIG_EXPERT=y`), `FB_TILEBLITTING`, `MDA_CONSOLE`,
    `STI_CONSOLE`, `SGI_NEWPORT_CONSOLE`. The installer turns them off. Without the VGA console there is no picture on a PC that boots in VGA
-   text mode until the graphics driver has loaded. Console rotation, Speakup and the braille console can't be used together with it.
+   text mode until the graphics driver has loaded. Console rotation can't be used together with it.
 2. `setfont`: `./install.sh setfont`, or build kbd 2.10.0 with `kbd-2.10.0-glyph21.patch` yourself, for example as a user patch of your
    package manager. It works with other kernels as before.
 3. Font: `./install.sh font` finds the fonts and makes the big one. Under it is `tools/make-font.c`, which adds the characters that a PSF2 font lacks, drawn from outline fonts. Box drawing

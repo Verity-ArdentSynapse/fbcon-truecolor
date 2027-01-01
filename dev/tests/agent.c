@@ -161,6 +161,14 @@ int main(void)
 			if (f < 0) err = errno;
 			else { while ((r = read(f, buf + n, sizeof buf - n)) > 0) n += r; if (r < 0) err = errno; close(f); }
 			reply(err, buf, n);
+		} else if (!strcmp(cmd, "noecho")) { // typed keys don't appear on the tty
+			struct termios t; tcgetattr(fd, &t); t.c_lflag &= ~(ECHO | ECHONL); reply(tcsetattr(fd, TCSANOW, &t), 0, 0);
+		} else if (!strcmp(cmd, "soft")) { // what Speakup says to /dev/softsynth; payload: path, a[1]: size of each read. Stays open
+			static int f = -1; ssize_t n = 0, r = 0;
+			if (f < 0) f = open((char *)buf, O_RDONLY | O_NONBLOCK);
+			if (f < 0) err = errno;
+			else { while (n + a[1] <= (int)sizeof buf && (r = read(f, buf + n, a[1])) > 0) n += r; if (r < 0 && errno != EAGAIN) err = errno; }
+			reply(err, buf, n);
 		} else if (!strcmp(cmd, "put")) { // payload: path NUL data, a[1]: offset
 			char *p = (char *)buf; size_t l = strlen(p) + 1; int f = open(p, O_WRONLY | (p[0] == '/' && !strrchr(p + 1, '/') ? O_CREAT : 0), 0755); // new files only in /
 			if (f < 0) err = errno;

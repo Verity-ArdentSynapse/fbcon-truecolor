@@ -398,7 +398,7 @@ choose_patch() { # sets BIG and applies the patch
 	say "Which patch?"
 	say "  1) colours: 24-bit colours. Small, and nothing changes for other programs"
 	say "  2) colours and big fonts: also fonts with thousands of glyphs (icons, Braille, symbols). It turns off the"
-	say "     VGA text console, console rotation, and the Speakup screen reader and braille console"
+	say "     VGA text console and console rotation"
 	while :; do ask "Which one?" 1; case $REPLY in 1) want=fbcon-truecolor; BIG=n; break;; 2) want=fbcon-truecolor-glyph21; BIG=y; break;; esac; done
 	st=$(state_of "$TREE")
 	[ "$st" = "$want" ] && { say "$TREE already has $want.patch."; return; }
@@ -469,7 +469,7 @@ configure_tree() {
 	cfg -e FRAMEBUFFER_CONSOLE_PALETTE_$th
 	if [ "$BIG" = y ]; then
 		cfg -e EXPERT -d VGA_CONSOLE -d MDA_CONSOLE -d FB_TILEBLITTING -d FRAMEBUFFER_CONSOLE_ROTATION \
-			-d SPEAKUP -d A11Y_BRAILLE_CONSOLE -e FB_GLYPH_21BIT
+			-e FB_GLYPH_21BIT
 	fi
 	mk -s olddefconfig || die "make olddefconfig failed."
 	is_set FRAMEBUFFER_CONSOLE_TRUECOLOR || bad_config "CONFIG_FRAMEBUFFER_CONSOLE_TRUECOLOR can't be turned on with this config. It needs CONFIG_FRAMEBUFFER_CONSOLE."

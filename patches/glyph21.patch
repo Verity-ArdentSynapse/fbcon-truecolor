@@ -24,29 +24,794 @@ Changed here on 2026-12-30 and 2026-12-31 (by Verity-ArdentSynapse, with Claude)
   replaced as a whole and freed after an RCU grace period. The same goes for the Unicode map that holds them, which
   has this problem in the kernel without the patch too.
 - console_map_init() takes the console lock, which con_set_default_unimap() requires (2027-01-01).
+- Speakup and the braille console work with the wider cells, and Speakup passes characters above 0xffff on to the
+  synthesizer (2027-01-01). Also fixed there, problems of the kernel without the patch too: Speakup wrote past its line
+  buffers with more than 256 columns and counted colours past the end of the screen; the braille console read past it.
+  A program needs a buffer of at least 4 bytes, not 3, to read /dev/softsynthu.
 - Kconfig: not together with console rotation, tile blitting or the VGA, MDA, STI and Newport text consoles, which
   still use 16-bit cells.
 
---- a/drivers/accessibility/Kconfig
-+++ b/drivers/accessibility/Kconfig
-@@ -21,6 +21,7 @@ config A11Y_BRAILLE_CONSOLE
- 	bool "Console on braille device"
- 	depends on VT
- 	depends on SERIAL_CORE_CONSOLE
-+	depends on !FB_GLYPH_21BIT
- 	help
- 	  Enables console output on a braille device connected to a 8250
- 	  serial port. For now only the VisioBraille device is supported.
---- a/drivers/accessibility/speakup/Kconfig
-+++ b/drivers/accessibility/speakup/Kconfig
-@@ -3,6 +3,7 @@ menu "Speakup console speech"
+--- a/drivers/accessibility/braille/braille_console.c
++++ b/drivers/accessibility/braille/braille_console.c
+@@ -43,7 +43,7 @@ static void beep(unsigned int freq)
+ /* mini console */
+ #define WIDTH 40
+ #define BRAILLE_KEY KEY_INSERT
+-static u16 console_buf[WIDTH];
++static u32 console_buf[WIDTH];
+ static int console_cursor;
  
- config SPEAKUP
- 	depends on VT
-+	depends on !FB_GLYPH_21BIT
- 	tristate "Speakup core"
- 	help
- 		This is the Speakup screen reader.  Think of it as a
+ /* mini view of VC */
+@@ -58,13 +58,13 @@ static int lastVC = -1;
+ static struct console *braille_co;
+ 
+ /* Very VisioBraille-specific */
+-static void braille_write(u16 *buf)
++static void braille_write(u32 *buf)
+ {
+-	static u16 lastwrite[WIDTH];
++	static u32 lastwrite[WIDTH];
+ 	unsigned char data[1 + 1 + 2*WIDTH + 2 + 1], csum = 0, *c;
+ 	struct nbcon_write_context wctxt = { };
+ 	unsigned long flags;
+-	u16 out;
++	u32 out;
+ 	int i;
+ 
+ 	if (!braille_co)
+@@ -177,12 +177,19 @@ static void vc_maybe_cursor_moved(struct
+ /* Show portion of VC at vc_x, vc_y */
+ static void vc_refresh(struct vc_data *vc)
+ {
+-	u16 buf[WIDTH];
++	u32 buf[WIDTH];
+ 	int i;
+ 
+ 	for (i = 0; i < WIDTH; i++) {
+-		u16 glyph = screen_glyph(vc,
+-				2 * (vc_x + i) + vc_y * vc->vc_size_row);
++		int x = vc_x + i;
++		u32 glyph;
++
++		/* The line may end before the braille display does */
++		if (x < 0 || x >= vc->vc_cols) {
++			buf[i] = ' ';
++			continue;
++		}
++		glyph = screen_glyph(vc, GLYPH_SZ * x + vc_y * vc->vc_size_row);
+ 		buf[i] = inverse_translate(vc, glyph, true);
+ 	}
+ 	braille_write(buf);
+--- a/drivers/accessibility/speakup/buffers.c
++++ b/drivers/accessibility/speakup/buffers.c
+@@ -8,10 +8,10 @@
+ 
+ #define SYNTH_BUF_SIZE 8192	/* currently 8K bytes */
+ 
+-static u16 synth_buffer[SYNTH_BUF_SIZE];	/* guess what this is for! */
+-static u16 *buff_in = synth_buffer;
+-static u16 *buff_out = synth_buffer;
+-static u16 *buffer_end = synth_buffer + SYNTH_BUF_SIZE - 1;
++static u32 synth_buffer[SYNTH_BUF_SIZE];	/* guess what this is for! */
++static u32 *buff_in = synth_buffer;
++static u32 *buff_out = synth_buffer;
++static u32 *buffer_end = synth_buffer + SYNTH_BUF_SIZE - 1;
+ 
+ /* These try to throttle applications by stopping the TTYs
+  * Note: we need to make sure that we will restart them eventually, which is
+@@ -60,7 +60,7 @@ int synth_buffer_empty(void)
+ }
+ EXPORT_SYMBOL_GPL(synth_buffer_empty);
+ 
+-void synth_buffer_add(u16 ch)
++void synth_buffer_add(u32 ch)
+ {
+ 	if (!synth->alive) {
+ 		/* This makes sure that we won't stop TTYs if there is no synth
+@@ -83,9 +83,9 @@ void synth_buffer_add(u16 ch)
+ 	spk_paused = false;
+ }
+ 
+-u16 synth_buffer_getc(void)
++u32 synth_buffer_getc(void)
+ {
+-	u16 ch;
++	u32 ch;
+ 
+ 	if (buff_out == buff_in)
+ 		return 0;
+@@ -96,7 +96,7 @@ u16 synth_buffer_getc(void)
+ }
+ EXPORT_SYMBOL_GPL(synth_buffer_getc);
+ 
+-u16 synth_buffer_peek(void)
++u32 synth_buffer_peek(void)
+ {
+ 	if (buff_out == buff_in)
+ 		return 0;
+--- a/drivers/accessibility/speakup/main.c
++++ b/drivers/accessibility/speakup/main.c
+@@ -58,7 +58,7 @@ MODULE_PARM_DESC(quiet, "Do not announce
+ special_func spk_special_handler;
+ 
+ short spk_pitch_shift, synth_flags;
+-static u16 buf[256];
++static u32 buf[256];
+ int spk_attrib_bleep, spk_bleeps, spk_bleep_time = 10;
+ int spk_no_intr, spk_spell_delay;
+ int spk_key_echo, spk_say_word_ctl;
+@@ -106,7 +106,7 @@ static enum cursor_track cursor_track =
+ 
+ static struct tty_struct *tty;
+ 
+-static void spkup_write(const u16 *in_buf, int count);
++static void spkup_write(const u32 *in_buf, int count);
+ 
+ static char *phonetic[] = {
+ 	"alfa", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
+@@ -257,8 +257,7 @@ static struct notifier_block vt_notifier
+ 
+ static unsigned char get_attributes(struct vc_data *vc, u16 *pos)
+ {
+-	pos = screen_pos(vc, pos - (u16 *)vc->vc_origin, true);
+-	return (scr_readw(pos) & ~vc->vc_hi_font_mask) >> 8;
++	return screen_attr(vc, (u_long)pos - vc->vc_origin);
+ }
+ 
+ static void speakup_date(struct vc_data *vc)
+@@ -419,7 +418,7 @@ static void announce_edge(struct vc_data
+ 			     spk_msg_get(MSG_EDGE_MSGS_START + msg_id - 1));
+ }
+ 
+-static void speak_char(u16 ch)
++static void speak_char(u32 ch)
+ {
+ 	char *cp;
+ 	struct var_t *direct = spk_get_var(DIRECT);
+@@ -454,32 +453,22 @@ static void speak_char(u16 ch)
+ 	}
+ }
+ 
+-static u16 get_char(struct vc_data *vc, u16 *pos, u_char *attribs)
++static u32 get_char(struct vc_data *vc, u16 *pos, u_char *attribs)
+ {
+-	u16 ch = ' ';
++	u32 ch = ' ';
+ 
+ 	if (vc && pos) {
+-		u16 w;
+-		u16 c;
++		int offset = (u_long)pos - vc->vc_origin;
+ 
+-		pos = screen_pos(vc, pos - (u16 *)vc->vc_origin, true);
+-		w = scr_readw(pos);
+-		c = w & 0xff;
+-
+-		if (w & vc->vc_hi_font_mask) {
+-			w &= ~vc->vc_hi_font_mask;
+-			c |= 0x100;
+-		}
+-
+-		ch = inverse_translate(vc, c, true);
+-		*attribs = (w & 0xff00) >> 8;
++		ch = inverse_translate(vc, screen_glyph(vc, offset), true);
++		*attribs = screen_attr(vc, offset);
+ 	}
+ 	return ch;
+ }
+ 
+ static void say_char(struct vc_data *vc)
+ {
+-	u16 ch;
++	u32 ch;
+ 
+ 	spk_old_attr = spk_attr;
+ 	ch = get_char(vc, (u16 *)spk_pos, &spk_attr);
+@@ -494,7 +483,7 @@ static void say_char(struct vc_data *vc)
+ 
+ static void say_phonetic_char(struct vc_data *vc)
+ {
+-	u16 ch;
++	u32 ch;
+ 
+ 	spk_old_attr = spk_attr;
+ 	ch = get_char(vc, (u16 *)spk_pos, &spk_attr);
+@@ -516,7 +505,7 @@ static void say_prev_char(struct vc_data
+ 		return;
+ 	}
+ 	spk_x--;
+-	spk_pos -= 2;
++	spk_pos -= GLYPH_SZ;
+ 	say_char(vc);
+ }
+ 
+@@ -528,7 +517,7 @@ static void say_next_char(struct vc_data
+ 		return;
+ 	}
+ 	spk_x++;
+-	spk_pos += 2;
++	spk_pos += GLYPH_SZ;
+ 	say_char(vc);
+ }
+ 
+@@ -544,8 +533,8 @@ static void say_next_char(struct vc_data
+ static u_long get_word(struct vc_data *vc)
+ {
+ 	u_long cnt = 0, tmpx = spk_x, tmp_pos = spk_pos;
+-	u16 ch;
+-	u16 attr_ch;
++	u32 ch;
++	u32 attr_ch;
+ 	u_char temp;
+ 
+ 	spk_old_attr = spk_attr;
+@@ -558,24 +547,24 @@ static u_long get_word(struct vc_data *v
+ 		return 0;
+ 	} else if (tmpx < vc->vc_cols - 2 &&
+ 		   (ch == SPACE || ch == 0 || (ch < 0x100 && IS_WDLM(ch))) &&
+-		   get_char(vc, (u16 *)tmp_pos + 1, &temp) > SPACE) {
+-		tmp_pos += 2;
++		   get_char(vc, (u16 *)tmp_pos + GLYPH_HW, &temp) > SPACE) {
++		tmp_pos += GLYPH_SZ;
+ 		tmpx++;
+ 	} else {
+ 		while (tmpx > 0) {
+-			ch = get_char(vc, (u16 *)tmp_pos - 1, &temp);
++			ch = get_char(vc, (u16 *)tmp_pos - GLYPH_HW, &temp);
+ 			if ((ch == SPACE || ch == 0 ||
+ 			     (ch < 0x100 && IS_WDLM(ch))) &&
+ 			    get_char(vc, (u16 *)tmp_pos, &temp) > SPACE)
+ 				break;
+-			tmp_pos -= 2;
++			tmp_pos -= GLYPH_SZ;
+ 			tmpx--;
+ 		}
+ 	}
+ 	attr_ch = get_char(vc, (u16 *)tmp_pos, &spk_attr);
+ 	buf[cnt++] = attr_ch;
+ 	while (tmpx < vc->vc_cols - 1 && cnt < ARRAY_SIZE(buf) - 1) {
+-		tmp_pos += 2;
++		tmp_pos += GLYPH_SZ;
+ 		tmpx++;
+ 		ch = get_char(vc, (u16 *)tmp_pos, &temp);
+ 		if (ch == SPACE || ch == 0 ||
+@@ -604,7 +593,7 @@ static void say_word(struct vc_data *vc)
+ static void say_prev_word(struct vc_data *vc)
+ {
+ 	u_char temp;
+-	u16 ch;
++	u32 ch;
+ 	enum edge edge_said = edge_none;
+ 	u16 last_state = 0, state = 0;
+ 
+@@ -634,7 +623,7 @@ static void say_prev_word(struct vc_data
+ 		} else {
+ 			spk_x--;
+ 		}
+-		spk_pos -= 2;
++		spk_pos -= GLYPH_SZ;
+ 		ch = get_char(vc, (u16 *)spk_pos, &temp);
+ 		if (ch == SPACE || ch == 0)
+ 			state = 0;
+@@ -643,7 +632,7 @@ static void say_prev_word(struct vc_data
+ 		else
+ 			state = 2;
+ 		if (state < last_state) {
+-			spk_pos += 2;
++			spk_pos += GLYPH_SZ;
+ 			spk_x++;
+ 			break;
+ 		}
+@@ -659,7 +648,7 @@ static void say_prev_word(struct vc_data
+ static void say_next_word(struct vc_data *vc)
+ {
+ 	u_char temp;
+-	u16 ch;
++	u32 ch;
+ 	enum edge edge_said = edge_none;
+ 	u16 last_state = 2, state = 0;
+ 
+@@ -690,7 +679,7 @@ static void say_next_word(struct vc_data
+ 		} else {
+ 			spk_x++;
+ 		}
+-		spk_pos += 2;
++		spk_pos += GLYPH_SZ;
+ 		last_state = state;
+ 	}
+ 	if (edge_said > edge_none)
+@@ -701,12 +690,12 @@ static void say_next_word(struct vc_data
+ static void spell_word(struct vc_data *vc)
+ {
+ 	static char const *delay_str[] = { "", ",", ".", ". .", ". . ." };
+-	u16 *cp = buf;
++	u32 *cp = buf;
+ 	char *cp1;
+ 	char *str_cap = spk_str_caps_stop;
+ 	char *last_cap = spk_str_caps_stop;
+ 	struct var_t *direct = spk_get_var(DIRECT);
+-	u16 ch;
++	u32 ch;
+ 
+ 	if (!get_word(vc))
+ 		return;
+@@ -750,15 +739,15 @@ static void spell_word(struct vc_data *v
+ 
+ static int get_line(struct vc_data *vc)
+ {
+-	u_long tmp = spk_pos - (spk_x * 2);
++	u_long tmp = spk_pos - (spk_x * GLYPH_SZ);
+ 	int i = 0;
+ 	u_char tmp2;
+ 
+ 	spk_old_attr = spk_attr;
+ 	spk_attr = get_attributes(vc, (u16 *)spk_pos);
+-	for (i = 0; i < vc->vc_cols; i++) {
++	for (i = 0; i < vc->vc_cols && i < ARRAY_SIZE(buf) - 2; i++) {
+ 		buf[i] = get_char(vc, (u16 *)tmp, &tmp2);
+-		tmp += 2;
++		tmp += GLYPH_SZ;
+ 	}
+ 	for (--i; i >= 0; i--)
+ 		if (buf[i] != SPACE)
+@@ -769,7 +758,7 @@ static int get_line(struct vc_data *vc)
+ static void say_line(struct vc_data *vc)
+ {
+ 	int i = get_line(vc);
+-	u16 *cp;
++	u32 *cp;
+ 	u16 saved_punc_mask = spk_punc_mask;
+ 
+ 	if (i == 0) {
+@@ -823,8 +812,8 @@ static int say_from_to(struct vc_data *v
+ 	spk_attr = get_attributes(vc, (u16 *)from);
+ 	while (from < to) {
+ 		buf[i++] = get_char(vc, (u16 *)from, &tmp);
+-		from += 2;
+-		if (i >= vc->vc_size_row)
++		from += GLYPH_SZ;
++		if (i >= ARRAY_SIZE(buf) - 2)
+ 			break;
+ 	}
+ 	for (--i; i >= 0; i--)
+@@ -846,9 +835,9 @@ static void say_line_from_to(struct vc_d
+ 			     int read_punc)
+ {
+ 	u_long start = vc->vc_origin + (spk_y * vc->vc_size_row);
+-	u_long end = start + (to * 2);
++	u_long end = start + (to * GLYPH_SZ);
+ 
+-	start += from * 2;
++	start += from * GLYPH_SZ;
+ 	if (say_from_to(vc, start, end, read_punc) <= 0)
+ 		if (cursor_track != read_all_mode)
+ 			synth_printf("%s\n", spk_msg_get(MSG_BLANK));
+@@ -858,11 +847,11 @@ static void say_line_from_to(struct vc_d
+ 
+ static int currsentence;
+ static int numsentences[2];
+-static u16 *sentbufend[2];
+-static u16 *sentmarks[2][10];
++static u32 *sentbufend[2];
++static u32 *sentmarks[2][10];
+ static int currbuf;
+ static int bn;
+-static u16 sentbuf[2][256];
++static u32 sentbuf[2][256];
+ 
+ static int say_sentence_num(int num, int prev)
+ {
+@@ -889,7 +878,7 @@ static int get_sentence_buf(struct vc_da
+ 		currbuf = 0;
+ 	bn = currbuf;
+ 	start = vc->vc_origin + ((spk_y) * vc->vc_size_row);
+-	end = vc->vc_origin + ((spk_y) * vc->vc_size_row) + vc->vc_cols * 2;
++	end = vc->vc_origin + ((spk_y) * vc->vc_size_row) + vc->vc_cols * GLYPH_SZ;
+ 
+ 	numsentences[bn] = 0;
+ 	sentmarks[bn][0] = &sentbuf[bn][0];
+@@ -910,8 +899,8 @@ static int get_sentence_buf(struct vc_da
+ 			}
+ 		}
+ 		i++;
+-		start += 2;
+-		if (i >= vc->vc_size_row)
++		start += GLYPH_SZ;
++		if (i >= ARRAY_SIZE(sentbuf[bn]) - 2)
+ 			break;
+ 	}
+ 
+@@ -960,8 +949,8 @@ static void speakup_win_say(struct vc_da
+ 	start = vc->vc_origin + (win_top * vc->vc_size_row);
+ 	end = vc->vc_origin + (win_bottom * vc->vc_size_row);
+ 	while (start <= end) {
+-		from = start + (win_left * 2);
+-		to = start + (win_right * 2);
++		from = start + (win_left * GLYPH_SZ);
++		to = start + (win_right * GLYPH_SZ);
+ 		say_from_to(vc, from, to, 1);
+ 		start += vc->vc_size_row;
+ 	}
+@@ -970,7 +959,7 @@ static void speakup_win_say(struct vc_da
+ static void top_edge(struct vc_data *vc)
+ {
+ 	spk_parked |= 0x01;
+-	spk_pos = vc->vc_origin + 2 * spk_x;
++	spk_pos = vc->vc_origin + GLYPH_SZ * spk_x;
+ 	spk_y = 0;
+ 	say_line(vc);
+ }
+@@ -986,7 +975,7 @@ static void bottom_edge(struct vc_data *
+ static void left_edge(struct vc_data *vc)
+ {
+ 	spk_parked |= 0x01;
+-	spk_pos -= spk_x * 2;
++	spk_pos -= spk_x * GLYPH_SZ;
+ 	spk_x = 0;
+ 	say_char(vc);
+ }
+@@ -994,7 +983,7 @@ static void left_edge(struct vc_data *vc
+ static void right_edge(struct vc_data *vc)
+ {
+ 	spk_parked |= 0x01;
+-	spk_pos += (vc->vc_cols - spk_x - 1) * 2;
++	spk_pos += (vc->vc_cols - spk_x - 1) * GLYPH_SZ;
+ 	spk_x = vc->vc_cols - 1;
+ 	say_char(vc);
+ }
+@@ -1002,7 +991,7 @@ static void right_edge(struct vc_data *v
+ static void say_first_char(struct vc_data *vc)
+ {
+ 	int i, len = get_line(vc);
+-	u16 ch;
++	u32 ch;
+ 
+ 	spk_parked |= 0x01;
+ 	if (len == 0) {
+@@ -1013,7 +1002,7 @@ static void say_first_char(struct vc_dat
+ 		if (buf[i] != SPACE)
+ 			break;
+ 	ch = buf[i];
+-	spk_pos -= (spk_x - i) * 2;
++	spk_pos -= (spk_x - i) * GLYPH_SZ;
+ 	spk_x = i;
+ 	synth_printf("%d, ", ++i);
+ 	speak_char(ch);
+@@ -1022,7 +1011,7 @@ static void say_first_char(struct vc_dat
+ static void say_last_char(struct vc_data *vc)
+ {
+ 	int len = get_line(vc);
+-	u16 ch;
++	u32 ch;
+ 
+ 	spk_parked |= 0x01;
+ 	if (len == 0) {
+@@ -1030,7 +1019,7 @@ static void say_last_char(struct vc_data
+ 		return;
+ 	}
+ 	ch = buf[--len];
+-	spk_pos -= (spk_x - len) * 2;
++	spk_pos -= (spk_x - len) * GLYPH_SZ;
+ 	spk_x = len;
+ 	synth_printf("%d, ", ++len);
+ 	speak_char(ch);
+@@ -1047,7 +1036,7 @@ static void say_position(struct vc_data
+ static void say_char_num(struct vc_data *vc)
+ {
+ 	u_char tmp;
+-	u16 ch = get_char(vc, (u16 *)spk_pos, &tmp);
++	u32 ch = get_char(vc, (u16 *)spk_pos, &tmp);
+ 
+ 	synth_printf(spk_msg_get(MSG_CHAR_INFO), ch, ch);
+ }
+@@ -1076,10 +1065,10 @@ static void say_to_right(struct vc_data
+ 
+ /* end of stub functions. */
+ 
+-static void spkup_write(const u16 *in_buf, int count)
++static void spkup_write(const u32 *in_buf, int count)
+ {
+ 	static int rep_count;
+-	static u16 ch = '\0', old_ch = '\0';
++	static u32 ch = '\0', old_ch = '\0';
+ 	static u16 char_type, last_type;
+ 	int in_count = count;
+ 
+@@ -1570,7 +1559,7 @@ static void do_handle_cursor(struct vc_d
+ 	spin_unlock_irqrestore(&speakup_info.spinlock, flags);
+ }
+ 
+-static void update_color_buffer(struct vc_data *vc, const u16 *ic, int len)
++static void update_color_buffer(struct vc_data *vc, const u32 *ic, int len)
+ {
+ 	int i, bi, hi;
+ 	int vc_num = vc->vc_num;
+@@ -1615,24 +1604,16 @@ static int count_highlight_color(struct
+ 	int i, bg;
+ 	int cc;
+ 	int vc_num = vc->vc_num;
+-	u16 ch;
+-	u16 *start = (u16 *)vc->vc_origin;
+ 
+ 	for (i = 0; i < 8; i++)
+ 		speakup_console[vc_num]->ht.bgcount[i] = 0;
+ 
+-	for (i = 0; i < vc->vc_rows; i++) {
+-		u16 *end = start + vc->vc_cols * 2;
+-		u16 *ptr;
+-
+-		for (ptr = start; ptr < end; ptr++) {
+-			ch = get_attributes(vc, ptr);
+-			bg = (ch & 0x70) >> 4;
+-			speakup_console[vc_num]->ht.bgcount[bg]++;
+-		}
+-		start += vc->vc_size_row;
++	for (i = 0; i < vc->vc_rows * vc->vc_cols; i++) {
++		bg = (screen_attr(vc, i * GLYPH_SZ) & 0x70) >> 4;
++		speakup_console[vc_num]->ht.bgcount[bg]++;
+ 	}
+ 
++
+ 	cc = 0;
+ 	for (i = 0; i < 8; i++)
+ 		if (speakup_console[vc_num]->ht.bgcount[i] > 0)
+@@ -1759,7 +1740,7 @@ static void speakup_bs(struct vc_data *v
+ }
+ 
+ /* called by: vt_notifier_call() */
+-static void speakup_con_write(struct vc_data *vc, u16 *str, int len)
++static void speakup_con_write(struct vc_data *vc, u32 *str, int len)
+ {
+ 	unsigned long flags;
+ 
+@@ -1953,7 +1934,7 @@ static int handle_goto(struct vc_data *v
+ 	static int num;
+ 	int maxlen;
+ 	char *cp;
+-	u16 wch;
++	u32 wch;
+ 
+ 	if (type == KT_SPKUP && ch == SPEAKUP_GOTO)
+ 		goto do_goto;
+@@ -1962,7 +1943,7 @@ static int handle_goto(struct vc_data *v
+ 	if (type != 0)
+ 		goto oops;
+ 	if (ch == 8) {
+-		u16 wch;
++		u32 wch;
+ 
+ 		if (num == 0)
+ 			return -1;
+@@ -2020,9 +2001,9 @@ do_goto:
+ 	spk_special_handler = NULL;
+ 	spk_parked |= 0x01;
+ 	if (goto_x) {
+-		spk_pos -= spk_x * 2;
++		spk_pos -= spk_x * GLYPH_SZ;
+ 		spk_x = goto_pos;
+-		spk_pos += goto_pos * 2;
++		spk_pos += goto_pos * GLYPH_SZ;
+ 		say_word(vc);
+ 	} else {
+ 		spk_y = goto_pos;
+@@ -2311,7 +2292,7 @@ static int vt_notifier_call(struct notif
+ 		if (param->c == '\b') {
+ 			speakup_bs(vc);
+ 		} else {
+-			u16 d = param->c;
++			u32 d = param->c;
+ 
+ 			speakup_con_write(vc, &d, 1);
+ 		}
+--- a/drivers/accessibility/speakup/speakup.h
++++ b/drivers/accessibility/speakup/speakup.h
+@@ -68,7 +68,7 @@ void synth_release(void);
+ 
+ void spk_do_flush(void);
+ void speakup_start_ttys(void);
+-void synth_buffer_add(u16 ch);
++void synth_buffer_add(u32 ch);
+ void synth_buffer_clear(void);
+ int speakup_set_selection(struct tty_struct *tty);
+ void speakup_cancel_selection(void);
+--- a/drivers/accessibility/speakup/speakup_soft.c
++++ b/drivers/accessibility/speakup/speakup_soft.c
+@@ -221,8 +221,8 @@ static ssize_t softsynthx_read(struct fi
+ 	int chars_sent = 0;
+ 	char __user *cp;
+ 	char *init;
+-	size_t bytes_per_ch = unicode ? 3 : 1;
+-	u16 ch;
++	size_t bytes_per_ch = unicode ? 4 : 1;
++	u32 ch;
+ 	int empty;
+ 	unsigned long flags;
+ 	DEFINE_WAIT(wait);
+@@ -257,7 +257,7 @@ static ssize_t softsynthx_read(struct fi
+ 	cp = buf;
+ 	init = get_initstring();
+ 
+-	/* Keep 3 bytes available for a 16bit UTF-8-encoded character */
++	/* Keep 4 bytes available for a 21bit UTF-8-encoded character */
+ 	while (chars_sent <= count - bytes_per_ch) {
+ 		if (synth_current() != &synth_soft)
+ 			break;
+@@ -294,12 +294,25 @@ static ssize_t softsynthx_read(struct fi
+ 
+ 			chars_sent += sizeof(s);
+ 			cp += sizeof(s);
+-		} else if (unicode) {
++		} else if (unicode && ch < 0x10000) {
+ 			u_char s[3] = {
+ 				0xe0 | (ch >> 12),
+ 				0x80 | ((ch >> 6) & 0x3f),
+ 				0x80 | (ch & 0x3f)
+ 			};
++
++			if (copy_to_user(cp, s, sizeof(s)))
++				return -EFAULT;
++
++			chars_sent += sizeof(s);
++			cp += sizeof(s);
++		} else if (unicode) {
++			u_char s[4] = {
++				0xf0 | (ch >> 18),
++				0x80 | ((ch >> 12) & 0x3f),
++				0x80 | ((ch >> 6) & 0x3f),
++				0x80 | (ch & 0x3f)
++			};
+ 
+ 			if (copy_to_user(cp, s, sizeof(s)))
+ 				return -EFAULT;
+--- a/drivers/accessibility/speakup/spk_priv.h
++++ b/drivers/accessibility/speakup/spk_priv.h
+@@ -40,8 +40,8 @@ void spk_ttyio_register_ldisc(void);
+ void spk_ttyio_unregister_ldisc(void);
+ 
+ void synth_buffer_skip_nonlatin1(void);
+-u16 synth_buffer_getc(void);
+-u16 synth_buffer_peek(void);
++u32 synth_buffer_getc(void);
++u32 synth_buffer_peek(void);
+ int synth_buffer_empty(void);
+ struct var_t *spk_get_var(enum var_id_t var_id);
+ ssize_t spk_var_show(struct kobject *kobj, struct kobj_attribute *attr,
+@@ -63,10 +63,10 @@ int spk_synth_is_alive_nop(struct spk_sy
+ int spk_synth_is_alive_restart(struct spk_synth *synth);
+ __printf(1, 2)
+ void synth_printf(const char *buf, ...);
+-void synth_putwc(u16 wc);
+-void synth_putwc_s(u16 wc);
+-void synth_putws(const u16 *buf);
+-void synth_putws_s(const u16 *buf);
++void synth_putwc(u32 wc);
++void synth_putwc_s(u32 wc);
++void synth_putws(const u32 *buf);
++void synth_putws_s(const u32 *buf);
+ int synth_request_region(unsigned long start, unsigned long n);
+ int synth_release_region(unsigned long start, unsigned long n);
+ int synth_add(struct spk_synth *in_synth);
+--- a/drivers/accessibility/speakup/spk_ttyio.c
++++ b/drivers/accessibility/speakup/spk_ttyio.c
+@@ -112,7 +112,7 @@ static struct tty_ldisc_ops spk_ttyio_ld
+ };
+ 
+ static int spk_ttyio_out(struct spk_synth *in_synth, const char ch);
+-static int spk_ttyio_out_unicode(struct spk_synth *in_synth, u16 ch);
++static int spk_ttyio_out_unicode(struct spk_synth *in_synth, u32 ch);
+ static void spk_ttyio_send_xchar(struct spk_synth *in_synth, char ch);
+ static void spk_ttyio_tiocmset(struct spk_synth *in_synth, unsigned int set, unsigned int clear);
+ static unsigned char spk_ttyio_in(struct spk_synth *in_synth);
+@@ -250,7 +250,7 @@ static int spk_ttyio_out(struct spk_synt
+ 	return 0;
+ }
+ 
+-static int spk_ttyio_out_unicode(struct spk_synth *in_synth, u16 ch)
++static int spk_ttyio_out_unicode(struct spk_synth *in_synth, u32 ch)
+ {
+ 	int ret;
+ 
+@@ -259,10 +259,15 @@ static int spk_ttyio_out_unicode(struct
+ 	} else if (ch < 0x800) {
+ 		ret  = spk_ttyio_out(in_synth, 0xc0 | (ch >> 6));
+ 		ret &= spk_ttyio_out(in_synth, 0x80 | (ch & 0x3f));
+-	} else {
++	} else if (ch < 0x10000) {
+ 		ret  = spk_ttyio_out(in_synth, 0xe0 | (ch >> 12));
+ 		ret &= spk_ttyio_out(in_synth, 0x80 | ((ch >> 6) & 0x3f));
+ 		ret &= spk_ttyio_out(in_synth, 0x80 | (ch & 0x3f));
++	} else {
++		ret  = spk_ttyio_out(in_synth, 0xf0 | (ch >> 18));
++		ret &= spk_ttyio_out(in_synth, 0x80 | ((ch >> 12) & 0x3f));
++		ret &= spk_ttyio_out(in_synth, 0x80 | ((ch >> 6) & 0x3f));
++		ret &= spk_ttyio_out(in_synth, 0x80 | (ch & 0x3f));
+ 	}
+ 	return ret;
+ }
+--- a/drivers/accessibility/speakup/spk_types.h
++++ b/drivers/accessibility/speakup/spk_types.h
+@@ -61,7 +61,7 @@ struct spk_highlight_color_track {
+ 	/* Count of each background color */
+ 	unsigned int bgcount[8];
+ 	/* Buffer for characters drawn with each background color */
+-	u16 highbuf[8][COLOR_BUFFER_SIZE];
++	u32 highbuf[8][COLOR_BUFFER_SIZE];
+ 	/* Current index into highbuf */
+ 	unsigned int highsize[8];
+ 	/* Reading Position for each color */
+@@ -156,7 +156,7 @@ struct spk_synth;
+ 
+ struct spk_io_ops {
+ 	int (*synth_out)(struct spk_synth *synth, const char ch);
+-	int (*synth_out_unicode)(struct spk_synth *synth, u16 ch);
++	int (*synth_out_unicode)(struct spk_synth *synth, u32 ch);
+ 	void (*send_xchar)(struct spk_synth *synth, char ch);
+ 	void (*tiocmset)(struct spk_synth *synth, unsigned int set, unsigned int clear);
+ 	unsigned char (*synth_in)(struct spk_synth *synth);
+--- a/drivers/accessibility/speakup/synth.c
++++ b/drivers/accessibility/speakup/synth.c
+@@ -53,7 +53,7 @@ static int do_synth_init(struct spk_synt
+  */
+ static void _spk_do_catch_up(struct spk_synth *synth, int unicode)
+ {
+-	u16 ch;
++	u32 ch;
+ 	unsigned long flags;
+ 	unsigned long jiff_max;
+ 	struct var_t *delay_time;
+@@ -280,7 +280,7 @@ void synth_writeu(const char *buf, size_
+ {
+ 	size_t i, consumed, want;
+ 
+-	/* Convert to u16 */
++	/* Convert to u32 */
+ 	for (i = 0; i < count; i++) {
+ 		s32 value;
+ 
+@@ -295,7 +295,7 @@ void synth_writeu(const char *buf, size_
+ 			continue;
+ 		}
+ 
+-		if (value < 0x10000)
++		if (value <= 0x10ffff)
+ 			synth_buffer_add(value);
+ 	}
+ 
+@@ -318,29 +318,29 @@ void synth_printf(const char *fmt, ...)
+ }
+ EXPORT_SYMBOL_GPL(synth_printf);
+ 
+-void synth_putwc(u16 wc)
++void synth_putwc(u32 wc)
+ {
+ 	synth_buffer_add(wc);
+ }
+ EXPORT_SYMBOL_GPL(synth_putwc);
+ 
+-void synth_putwc_s(u16 wc)
++void synth_putwc_s(u32 wc)
+ {
+ 	synth_buffer_add(wc);
+ 	synth_start();
+ }
+ EXPORT_SYMBOL_GPL(synth_putwc_s);
+ 
+-void synth_putws(const u16 *buf)
++void synth_putws(const u32 *buf)
+ {
+-	const u16 *p;
++	const u32 *p;
+ 
+ 	for (p = buf; *p; p++)
+ 		synth_buffer_add(*p);
+ }
+ EXPORT_SYMBOL_GPL(synth_putws);
+ 
+-void synth_putws_s(const u16 *buf)
++void synth_putws_s(const u32 *buf)
+ {
+ 	synth_putws(buf);
+ 	synth_start();
 --- a/drivers/gpu/drm/clients/Kconfig
 +++ b/drivers/gpu/drm/clients/Kconfig
 @@ -42,6 +42,18 @@ config DRM_FBDEV_EMULATION
@@ -2209,7 +2974,7 @@ Changed here on 2026-12-30 and 2026-12-31 (by Verity-ArdentSynapse, with Claude)
  	if (IS_ERR(font.data))
  		return PTR_ERR(font.data);
  
-@@ -5053,13 +5079,13 @@ int con_font_op(struct vc_data *vc, stru
+@@ -5053,17 +5079,28 @@ int con_font_op(struct vc_data *vc, stru
   */
  
  /* used by selection */
@@ -2228,7 +2993,22 @@ Changed here on 2026-12-30 and 2026-12-31 (by Verity-ArdentSynapse, with Claude)
  	return c;
  }
  EXPORT_SYMBOL_GPL(screen_glyph);
-@@ -5071,14 +5097,15 @@ u32 screen_glyph_unicode(const struct vc
+ 
++/* used by Speakup: the attribute at the same offset, without the font bit */
++u8 screen_attr(const struct vc_data *vc, int offset)
++{
++	u32 w = scr_readg(screenpos(vc, offset, true));
++
++	if (IS_ENABLED(CONFIG_FB_GLYPH_21BIT))
++		return w >> 24;
++	return (w & ~vc->vc_hi_font_mask) >> 8;
++}
++EXPORT_SYMBOL_GPL(screen_attr);
++
+ u32 screen_glyph_unicode(const struct vc_data *vc, int n)
+ {
+ 	u32 **uni_lines = vc->vc_uni_lines;
+@@ -5071,14 +5108,15 @@ u32 screen_glyph_unicode(const struct vc
  	if (uni_lines)
  		return uni_lines[n / vc->vc_cols][n % vc->vc_cols];
  
@@ -2247,7 +3027,7 @@ Changed here on 2026-12-30 and 2026-12-31 (by Verity-ArdentSynapse, with Claude)
  }
  EXPORT_SYMBOL_GPL(screen_pos);
  
-@@ -5096,16 +5123,18 @@ void putconsxy(struct vc_data *vc, unsig
+@@ -5096,16 +5134,18 @@ void putconsxy(struct vc_data *vc, unsig
  	set_cursor(vc);
  }
  
@@ -3652,16 +4432,17 @@ Changed here on 2026-12-30 and 2026-12-31 (by Verity-ArdentSynapse, with Claude)
  	return NULL;
 --- a/include/linux/selection.h
 +++ b/include/linux/selection.h
-@@ -33,7 +33,7 @@ extern unsigned char default_grn[];
+@@ -33,7 +33,8 @@ extern unsigned char default_grn[];
  extern unsigned char default_blu[];
  
  unsigned short *screen_pos(const struct vc_data *vc, int w_offset, bool viewed);
 -u16 screen_glyph(const struct vc_data *vc, int offset);
 +u32 screen_glyph(const struct vc_data *vc, int offset);
++u8 screen_attr(const struct vc_data *vc, int offset);
  u32 screen_glyph_unicode(const struct vc_data *vc, int offset);
  void complement_pos(struct vc_data *vc, int offset);
  void invert_screen(struct vc_data *vc, int offset, int count, bool viewed);
-@@ -41,8 +41,8 @@ void invert_screen(struct vc_data *vc, i
+@@ -41,8 +42,8 @@ void invert_screen(struct vc_data *vc, i
  void getconsxy(const struct vc_data *vc, unsigned char xy[static 2]);
  void putconsxy(struct vc_data *vc, unsigned char xy[static const 2]);
  

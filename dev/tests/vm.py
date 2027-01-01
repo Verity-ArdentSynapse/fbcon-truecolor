@@ -25,14 +25,14 @@ def image(k):
     return os.path.join(WORK, "bzImage-" + k)
 
 class VM:
-    def __init__(self, kernel, append="", mem=768, vga=False, res=(1024, 768)):
+    def __init__(self, kernel, append="", mem=768, vga=False, res=(1024, 768), serial=0, log="ttyS0"):
         rd = initrd(); self.dir = tempfile.mkdtemp(prefix="vm-", dir=os.environ.get("VMTMP", "/tmp"))
         q, a = self.dir + "/qmp", self.dir + "/agent"; self.log = self.dir + "/console.log"
         self.p = subprocess.Popen(["qemu-system-x86_64", *ACCEL, "-smp", "2", "-m", str(mem),
             "-display", "none", "-nic", "none", *(("-vga", "std") if vga else ("-vga", "none", "-device", f"bochs-display,edid=on,xres={res[0]},yres={res[1]}")),
             "-kernel", image(kernel), "-initrd", rd, "-no-reboot",
-            "-append", "console=tty0 console=ttyS0 loglevel=4 panic=-1 consoleblank=0 log_buf_len=4M " + ("nomodeset " if vga else "") + append,
-            "-serial", "file:" + self.log, "-chardev", f"socket,id=a,path={a},server=on,wait=off", "-serial", "chardev:a",
+            "-append", f"console=tty0 console={log} " + "loglevel=4 panic=-1 consoleblank=0 log_buf_len=4M " + ("nomodeset " if vga else "") + append,
+            "-serial", "file:" + self.log, "-chardev", f"socket,id=a,path={a},server=on,wait=off", "-serial", "chardev:a", *(x for i in range(serial) for x in ("-serial", f"file:{self.dir}/tty{i + 2}")),  # ttyS2, ttyS3: what the kernel writes
             "-qmp", f"unix:{q},server=on,wait=off"], stderr=open(self.dir + "/qemu.err", "w"),
             preexec_fn=lambda: ctypes.CDLL(None).prctl(1, 15))  # the VM must not outlive the test
         self.q = self._conn(q).makefile("rw"); self.q.readline(); self.qmp("qmp_capabilities")
