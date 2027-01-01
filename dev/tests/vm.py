@@ -31,7 +31,7 @@ class VM:
         self.p = subprocess.Popen(["qemu-system-x86_64", *ACCEL, "-smp", "2", "-m", str(mem),
             "-display", "none", "-nic", "none", *(("-vga", "std") if vga else ("-vga", "none", "-device", f"bochs-display,edid=on,xres={res[0]},yres={res[1]}")),
             "-kernel", image(kernel), "-initrd", rd, "-no-reboot",
-            "-append", "console=tty0 console=ttyS0 loglevel=4 panic=-1 consoleblank=0 " + ("nomodeset " if vga else "") + append,
+            "-append", "console=tty0 console=ttyS0 loglevel=4 panic=-1 consoleblank=0 log_buf_len=4M " + ("nomodeset " if vga else "") + append,
             "-serial", "file:" + self.log, "-chardev", f"socket,id=a,path={a},server=on,wait=off", "-serial", "chardev:a",
             "-qmp", f"unix:{q},server=on,wait=off"], stderr=open(self.dir + "/qemu.err", "w"),
             preexec_fn=lambda: ctypes.CDLL(None).prctl(1, 15))  # the VM must not outlive the test
@@ -74,11 +74,14 @@ class VM:
         self.cmd("vt", other); self.cmd("vt", tty)
     def console(self): return open(self.log, errors="replace").read()
     def problems(self):
-        return [l for l in self.console().splitlines() if re.search(r"BUG|KASAN|UBSAN|WARNING|Oops|possible (circular|recursive)|inconsistent lock|Call Trace|sleeping function|refcount|Kernel panic|general protection", l)]
+        # dmesg also has the warnings, which loglevel=4 keeps off the consoles. If the VM died there is only the serial log.
+        return [l for l in (getattr(self, "dmesg", "") or self.console()).splitlines() if re.search(r"BUG|KASAN|UBSAN|WARNING|Oops|possible (circular|recursive)|inconsistent lock|Call Trace|sleeping function|refcount|Kernel panic|general protection", l)]
     def close(self):
+        try: self.dmesg = self.cmd("dmesg").decode(errors="replace")
+        except Exception: pass
         try: self.cmd("off"); self.p.wait(10)
         except Exception: self.p.kill(); self.p.wait()
-        pr = self.problems(); log = self.console(); shutil.rmtree(self.dir); return pr, log
+        pr = self.problems(); log = self.console() + "\n==== dmesg\n" + getattr(self, "dmesg", ""); shutil.rmtree(self.dir); return pr, log
 
 def psf512():
     d = gzip.open("/usr/share/consolefonts/ter-v32b.psf.gz").read()

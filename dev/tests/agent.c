@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/klog.h>
 #include <sys/wait.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
@@ -183,6 +184,8 @@ int main(void)
 				_exit(0);
 			}
 			reply(0, 0, 0);
+		} else if (!strcmp(cmd, "dmesg")) { // all kernel messages, whatever the log level
+			int n = klogctl(3, (char *)buf, sizeof buf); reply(n < 0 ? errno : 0, buf, n < 0 ? 0 : n);
 		} else if (!strcmp(cmd, "off")) { reply(0, 0, 0); sync(); reboot(RB_POWER_OFF);
 		} else reply(ENOSYS, 0, 0);
 	}
