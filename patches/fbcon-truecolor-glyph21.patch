@@ -2333,7 +2333,7 @@ SOFTWARE.
  		memcpy(dest, &uni_lines[row][col], nr * sizeof(u32));
  	} else {
  		/*
-@@ -593,12 +601,200 @@ void vc_uniscr_copy_line(const struct vc
+@@ -593,12 +601,208 @@ void vc_uniscr_copy_line(const struct vc
  		int mask = vc->vc_hi_font_mask | 0xff;
  		u32 *uni_buf = dest;
  		while (nr--) {
@@ -2395,12 +2395,15 @@ SOFTWARE.
 +static void vc_rgb_swap(const struct vc_data *vc, struct vc_rgb *rgb, u8 attr)
 +{
 +	struct vc_rgb old = *rgb;
++	u32 marks = old.fg & VC_RGB_MARKS;
 +
 +	/* The caller swaps the colors in the attribute, that is enough. */
 +	if (!old.fg && !old.bg)
 +		return;
 +
-+	rgb->fg = old.bg ?: VC_RGB_INDEX | (attr >> 4);
++	/* underline and italic belong to the character, not to its color */
++	old.fg &= ~VC_RGB_MARKS;
++	rgb->fg = (old.bg ?: VC_RGB_INDEX | (attr >> 4)) | marks;
 +	rgb->bg = old.fg ?: VC_RGB_INDEX | (attr & 0x0f);
 +}
 +
@@ -2448,10 +2451,6 @@ SOFTWARE.
 +	if (vc->vc_hi_font_mask == 0x100)
 +		color &= 0x7f;
 +
-+	/*
-+	 * Unlike the 16 colors, a direct color is not replaced to indicate
-+	 * italic or underline.
-+	 */
 +	if (vc->state.intensity == VCI_HALF_BRIGHT && (rgb.fg & VC_RGB_DIRECT))
 +		rgb.fg = VC_RGB_DIRECT | ((rgb.fg >> 1) & 0x7f7f7f);
 +
@@ -2459,6 +2458,15 @@ SOFTWARE.
 +		vc_rgb_swap(vc, &rgb, color);
 +	if (vc->vc_decscnm)
 +		vc_rgb_swap(vc, &erase, color);
++
++	/*
++	 * Unlike the 16 colors, a direct color is not replaced to indicate
++	 * italic or underline. The console driver draws them instead.
++	 */
++	if (rgb.fg && vc->state.underline)
++		rgb.fg |= VC_RGB_UNDERLINE;
++	if (rgb.fg && vc->state.italic)
++		rgb.fg |= VC_RGB_ITALIC;
 +
 +	vc->vc_rgb_attr = rgb;
 +	vc->vc_rgb_erase_attr = erase;
@@ -2535,7 +2543,7 @@ SOFTWARE.
  static void con_scroll(struct vc_data *vc, unsigned int top,
  		       unsigned int bottom, enum con_scroll dir,
  		       unsigned int nr)
-@@ -620,11 +816,13 @@ static void con_scroll(struct vc_data *v
+@@ -620,11 +824,13 @@ static void con_scroll(struct vc_data *v
  	dst = (u16 *)(vc->vc_origin + vc->vc_size_row * (top + nr));
  
  	if (dir == SM_UP) {
@@ -2551,7 +2559,7 @@ SOFTWARE.
  }
  
  static void do_update_region(struct vc_data *vc, unsigned long start, int count)
-@@ -632,28 +830,33 @@ static void do_update_region(struct vc_d
+@@ -632,28 +838,33 @@ static void do_update_region(struct vc_d
  	unsigned int xx, yy, offset;
  	u16 *p = (u16 *)start;
  
@@ -2592,7 +2600,7 @@ SOFTWARE.
  		if (!count)
  			break;
  		xx = 0;
-@@ -713,63 +916,59 @@ static u8 build_attr(struct vc_data *vc,
+@@ -713,63 +924,59 @@ static u8 build_attr(struct vc_data *vc,
  		a ^= 0x80;
  	if (_intensity == VCI_BOLD)
  		a ^= 0x08;
@@ -2684,7 +2692,7 @@ SOFTWARE.
  		}
  	}
  
-@@ -782,14 +981,19 @@ void invert_screen(struct vc_data *vc, i
+@@ -782,14 +989,19 @@ void invert_screen(struct vc_data *vc, i
  void complement_pos(struct vc_data *vc, int offset)
  {
  	static int old_offset = -1;
@@ -2706,7 +2714,7 @@ SOFTWARE.
  		if (con_should_update(vc))
  			con_putc(vc, old, oldy, oldx);
  		notify_update(vc);
-@@ -799,14 +1003,21 @@ void complement_pos(struct vc_data *vc,
+@@ -799,14 +1011,21 @@ void complement_pos(struct vc_data *vc,
  
  	if (offset != -1 && offset >= 0 &&
  	    offset < vc->vc_screenbuf_size) {
@@ -2733,7 +2741,7 @@ SOFTWARE.
  			con_putc(vc, new, oldy, oldx);
  		}
  		notify_update(vc);
-@@ -818,8 +1029,11 @@ static void insert_char(struct vc_data *
+@@ -818,8 +1037,11 @@ static void insert_char(struct vc_data *
  	unsigned short *p = (unsigned short *) vc->vc_pos;
  
  	vc_uniscr_insert(vc, nr);
@@ -2747,7 +2755,7 @@ SOFTWARE.
  	vc->vc_need_wrap = 0;
  	if (con_should_update(vc))
  		do_update_region(vc, (unsigned long) p,
-@@ -831,9 +1045,12 @@ static void delete_char(struct vc_data *
+@@ -831,9 +1053,12 @@ static void delete_char(struct vc_data *
  	unsigned short *p = (unsigned short *) vc->vc_pos;
  
  	vc_uniscr_delete(vc, nr);
@@ -2763,7 +2771,7 @@ SOFTWARE.
  	vc->vc_need_wrap = 0;
  	if (con_should_update(vc))
  		do_update_region(vc, (unsigned long) p,
-@@ -841,11 +1058,13 @@ static void delete_char(struct vc_data *
+@@ -841,11 +1066,13 @@ static void delete_char(struct vc_data *
  }
  
  static int softcursor_original = -1;
@@ -2778,7 +2786,7 @@ SOFTWARE.
  
  	if (!(type & CUR_SW))
  		return;
-@@ -859,7 +1078,15 @@ static void add_softcursor(struct vc_dat
+@@ -859,7 +1086,15 @@ static void add_softcursor(struct vc_dat
  		i ^= CUR_BG;
  	if ((type & CUR_INVERT_FG_BG) && (i & CUR_FG) == ((i & CUR_BG) >> 4))
  		i ^= CUR_FG;
@@ -2795,7 +2803,7 @@ SOFTWARE.
  	if (con_should_update(vc))
  		con_putc(vc, i, vc->state.y, vc->state.x);
  }
-@@ -867,7 +1094,11 @@ static void add_softcursor(struct vc_dat
+@@ -867,7 +1102,11 @@ static void add_softcursor(struct vc_dat
  static void hide_softcursor(struct vc_data *vc)
  {
  	if (softcursor_original != -1) {
@@ -2808,7 +2816,7 @@ SOFTWARE.
  		if (con_should_update(vc))
  			con_putc(vc, softcursor_original, vc->state.y,
  				 vc->state.x);
-@@ -909,7 +1140,7 @@ static void set_origin(struct vc_data *v
+@@ -909,7 +1148,7 @@ static void set_origin(struct vc_data *v
  	vc->vc_visible_origin = vc->vc_origin;
  	vc->vc_scr_end = vc->vc_origin + vc->vc_screenbuf_size;
  	vc->vc_pos = vc->vc_origin + vc->vc_size_row * vc->state.y +
@@ -2817,7 +2825,7 @@ SOFTWARE.
  }
  
  static void save_screen(struct vc_data *vc)
-@@ -946,12 +1177,14 @@ static void flush_scrollback(struct vc_d
+@@ -946,12 +1185,14 @@ static void flush_scrollback(struct vc_d
  void clear_buffer_attributes(struct vc_data *vc)
  {
  	unsigned short *p = (unsigned short *)vc->vc_origin;
@@ -2836,7 +2844,7 @@ SOFTWARE.
  }
  
  void redraw_screen(struct vc_data *vc, int is_switch)
-@@ -1005,7 +1238,9 @@ void redraw_screen(struct vc_data *vc, i
+@@ -1005,7 +1246,9 @@ void redraw_screen(struct vc_data *vc, i
  		}
  
  		if (update && vc->vc_mode != KD_GRAPHICS)
@@ -2847,7 +2855,7 @@ SOFTWARE.
  	}
  	set_cursor(vc);
  	if (is_switch) {
-@@ -1044,16 +1279,21 @@ static void visual_init(struct vc_data *
+@@ -1044,16 +1287,21 @@ static void visual_init(struct vc_data *
  	vc->vc_hi_font_mask = 0;
  	vc->vc_complement_mask = 0;
  	vc->vc_can_do_color = 0;
@@ -2872,7 +2880,7 @@ SOFTWARE.
  static void visual_deinit(struct vc_data *vc)
  {
  	vc->vc_sw->con_deinit(vc);
-@@ -1177,6 +1417,7 @@ static int vc_do_resize(struct tty_struc
+@@ -1177,6 +1425,7 @@ static int vc_do_resize(struct tty_struc
  	unsigned int new_cols, new_rows, new_row_size, new_screen_size;
  	unsigned short *oldscreen, *newscreen;
  	u32 **new_uniscr = NULL;
@@ -2880,7 +2888,7 @@ SOFTWARE.
  
  	WARN_CONSOLE_UNLOCKED();
  
-@@ -1185,7 +1426,7 @@ static int vc_do_resize(struct tty_struc
+@@ -1185,7 +1434,7 @@ static int vc_do_resize(struct tty_struc
  
  	new_cols = (cols ? cols : vc->vc_cols);
  	new_rows = (lines ? lines : vc->vc_rows);
@@ -2889,7 +2897,7 @@ SOFTWARE.
  	new_screen_size = new_row_size * new_rows;
  
  	if (new_cols == vc->vc_cols && new_rows == vc->vc_rows) {
-@@ -1222,6 +1463,11 @@ static int vc_do_resize(struct tty_struc
+@@ -1222,6 +1471,11 @@ static int vc_do_resize(struct tty_struc
  		}
  	}
  
@@ -2901,7 +2909,7 @@ SOFTWARE.
  	if (vc_is_sel(vc))
  		clear_selection();
  
-@@ -1232,16 +1478,13 @@ static int vc_do_resize(struct tty_struc
+@@ -1232,16 +1486,13 @@ static int vc_do_resize(struct tty_struc
  	if (err) {
  		kfree(newscreen);
  		vc_uniscr_free(new_uniscr);
@@ -2922,7 +2930,7 @@ SOFTWARE.
  	old_origin = vc->vc_origin;
  	new_origin = (long) newscreen;
  	new_scr_end = new_origin + new_screen_size;
-@@ -1266,29 +1509,41 @@ static int vc_do_resize(struct tty_struc
+@@ -1266,29 +1517,41 @@ static int vc_do_resize(struct tty_struc
  	end = old_origin + old_row_size * min(old_rows, new_rows);
  
  	vc_uniscr_copy_area(new_uniscr, new_cols, new_rows,
@@ -2970,7 +2978,7 @@ SOFTWARE.
  
  	/* do part of a reset_terminal() */
  	vc->vc_top = 0;
-@@ -1377,6 +1632,7 @@ struct vc_data *vc_deallocate(unsigned i
+@@ -1377,6 +1640,7 @@ struct vc_data *vc_deallocate(unsigned i
  		}
  		vc_uniscr_free(vc->vc_saved_uni_lines);
  		vc->vc_saved_uni_lines = NULL;
@@ -2978,7 +2986,7 @@ SOFTWARE.
  	}
  	return vc;
  }
-@@ -1400,24 +1656,21 @@ const unsigned char color_table[] = { 0,
+@@ -1400,24 +1664,21 @@ const unsigned char color_table[] = { 0,
  				       8,12,10,14, 9,13,11,15 };
  EXPORT_SYMBOL(color_table);
  
@@ -3007,7 +3015,7 @@ SOFTWARE.
  };
  module_param_array(default_blu, byte, NULL, S_IRUGO | S_IWUSR);
  EXPORT_SYMBOL(default_blu);
-@@ -1454,7 +1707,7 @@ static void gotoxy(struct vc_data *vc, i
+@@ -1454,7 +1715,7 @@ static void gotoxy(struct vc_data *vc, i
  	else
  		vc->state.y = new_y;
  	vc->vc_pos = vc->vc_origin + vc->state.y * vc->vc_size_row +
@@ -3016,7 +3024,7 @@ SOFTWARE.
  	vc->vc_need_wrap = 0;
  }
  
-@@ -1507,7 +1760,7 @@ static void ri(struct vc_data *vc)
+@@ -1507,7 +1768,7 @@ static void ri(struct vc_data *vc)
  
  static inline void cr(struct vc_data *vc)
  {
@@ -3025,7 +3033,7 @@ SOFTWARE.
  	vc->vc_need_wrap = vc->state.x = 0;
  	notify_write(vc, '\r');
  }
-@@ -1515,7 +1768,7 @@ static inline void cr(struct vc_data *vc
+@@ -1515,7 +1776,7 @@ static inline void cr(struct vc_data *vc
  static inline void bs(struct vc_data *vc)
  {
  	if (vc->state.x) {
@@ -3034,7 +3042,7 @@ SOFTWARE.
  		vc->state.x--;
  		vc->vc_need_wrap = 0;
  		notify_write(vc, '\b');
-@@ -1545,13 +1798,13 @@ static void csi_J(struct vc_data *vc, en
+@@ -1545,13 +1806,13 @@ static void csi_J(struct vc_data *vc, en
  				     vc->vc_cols - vc->state.x);
  		vc_uniscr_clear_lines(vc, vc->state.y + 1,
  				      vc->vc_rows - vc->state.y - 1);
@@ -3050,7 +3058,7 @@ SOFTWARE.
  		start = (unsigned short *)vc->vc_origin;
  		break;
  	case CSI_J_FULL:
-@@ -1565,7 +1818,9 @@ static void csi_J(struct vc_data *vc, en
+@@ -1565,7 +1826,9 @@ static void csi_J(struct vc_data *vc, en
  	default:
  		return;
  	}
@@ -3061,7 +3069,7 @@ SOFTWARE.
  	if (con_should_update(vc))
  		do_update_region(vc, (unsigned long) start, count);
  	vc->vc_need_wrap = 0;
-@@ -1600,10 +1855,14 @@ static void csi_K(struct vc_data *vc)
+@@ -1600,10 +1863,14 @@ static void csi_K(struct vc_data *vc)
  		return;
  	}
  	vc_uniscr_clear_line(vc, vc->state.x + offset, count);
@@ -3078,7 +3086,7 @@ SOFTWARE.
  }
  
  /* erase the following count positions */
-@@ -1612,7 +1871,9 @@ static void csi_X(struct vc_data *vc)
+@@ -1612,7 +1879,9 @@ static void csi_X(struct vc_data *vc)
  	unsigned int count = clamp(vc->vc_par[0], 1, vc->vc_cols - vc->state.x);
  
  	vc_uniscr_clear_line(vc, vc->state.x, count);
@@ -3089,7 +3097,7 @@ SOFTWARE.
  	if (con_should_update(vc))
  		vc->vc_sw->con_clear(vc, vc->state.y, vc->state.x, count);
  	vc->vc_need_wrap = 0;
-@@ -1626,6 +1887,7 @@ static void default_attr(struct vc_data
+@@ -1626,6 +1895,7 @@ static void default_attr(struct vc_data
  	vc->state.reverse = false;
  	vc->state.blink = false;
  	vc->state.color = vc->vc_def_color;
@@ -3097,7 +3105,7 @@ SOFTWARE.
  }
  
  struct rgb { u8 r; u8 g; u8 b; };
-@@ -1681,14 +1943,87 @@ static void rgb_background(struct vc_dat
+@@ -1681,14 +1951,87 @@ static void rgb_background(struct vc_dat
  }
  
  /*
@@ -3187,7 +3195,7 @@ SOFTWARE.
  {
  	struct rgb c;
  
-@@ -1698,18 +2033,34 @@ static int vc_t416_color(struct vc_data
+@@ -1698,18 +2041,34 @@ static int vc_t416_color(struct vc_data
  
  	if (vc->vc_par[i] == 5 && i + 1 <= vc->vc_npar) {
  		/* 256 colours */
@@ -3225,7 +3233,7 @@ SOFTWARE.
  
  	return i;
  }
-@@ -1821,20 +2172,25 @@ static void csi_m(struct vc_data *vc)
+@@ -1821,20 +2180,25 @@ static void csi_m(struct vc_data *vc)
  			vc->state.reverse = false;
  			break;
  		case CSI_m_FG_COLOR:
@@ -3253,7 +3261,7 @@ SOFTWARE.
  			vc->state.intensity = VCI_BOLD;
  			vc->vc_par[i] -= CSI_m_BRIGHT_FG_COLOR_OFF;
  			fallthrough;
-@@ -1842,14 +2198,19 @@ static void csi_m(struct vc_data *vc)
+@@ -1842,14 +2206,19 @@ static void csi_m(struct vc_data *vc)
  			vc->vc_par[i] -= CSI_m_FG_COLOR_BEG;
  			vc->state.color = color_table[vc->vc_par[i]] |
  				(vc->state.color & 0xf0);
@@ -3273,7 +3281,7 @@ SOFTWARE.
  			break;
  		}
  	update_attr(vc);
-@@ -1916,7 +2277,7 @@ static int get_bracketed_paste(struct tt
+@@ -1916,7 +2285,7 @@ static int get_bracketed_paste(struct tt
  /* console_lock is held */
  static void enter_alt_screen(struct vc_data *vc)
  {
@@ -3282,7 +3290,7 @@ SOFTWARE.
  
  	if (vc->vc_saved_screen != NULL)
  		return; /* Already inside an alt-screen */
-@@ -1925,6 +2286,7 @@ static void enter_alt_screen(struct vc_d
+@@ -1925,6 +2294,7 @@ static void enter_alt_screen(struct vc_d
  		return;
  	vc->vc_saved_uni_lines = vc->vc_uni_lines;
  	vc->vc_uni_lines = NULL;
@@ -3290,7 +3298,7 @@ SOFTWARE.
  	vc->vc_saved_rows = vc->vc_rows;
  	vc->vc_saved_cols = vc->vc_cols;
  	save_cur(vc);
-@@ -1942,9 +2304,11 @@ static void leave_alt_screen(struct vc_d
+@@ -1942,9 +2312,11 @@ static void leave_alt_screen(struct vc_d
  	if (vc->vc_saved_screen == NULL)
  		return; /* Not inside an alt-screen */
  	for (unsigned int r = 0; r < rows; r++) {
@@ -3305,7 +3313,7 @@ SOFTWARE.
  	}
  	/*
  	 * If the console was resized while in the alternate screen,
-@@ -1966,10 +2330,12 @@ static void leave_alt_screen(struct vc_d
+@@ -1966,10 +2338,12 @@ static void leave_alt_screen(struct vc_d
  	}
  	vc_uniscr_set(vc, vc->vc_saved_uni_lines);
  	vc->vc_saved_uni_lines = NULL;
@@ -3319,7 +3327,7 @@ SOFTWARE.
  	kfree(vc->vc_saved_screen);
  	vc->vc_saved_screen = NULL;
  }
-@@ -2118,8 +2484,6 @@ static void csi_RSB(struct vc_data *vc)
+@@ -2118,8 +2492,6 @@ static void csi_RSB(struct vc_data *vc)
  		break;
  	case CSI_RSB_MAKE_CUR_COLOR_DEFAULT:
  		vc->vc_def_color = vc->vc_attr;
@@ -3328,7 +3336,7 @@ SOFTWARE.
  		default_attr(vc);
  		update_attr(vc);
  		break;
-@@ -2292,6 +2656,7 @@ static void reset_terminal(struct vc_dat
+@@ -2292,6 +2664,7 @@ static void reset_terminal(struct vc_dat
  		vc->vc_saved_screen = NULL;
  		vc_uniscr_free(vc->vc_saved_uni_lines);
  		vc->vc_saved_uni_lines = NULL;
@@ -3336,7 +3344,7 @@ SOFTWARE.
  		vc->vc_saved_rows = 0;
  		vc->vc_saved_cols = 0;
  	}
-@@ -2389,7 +2754,7 @@ static bool handle_ascii(struct tty_stru
+@@ -2389,7 +2762,7 @@ static bool handle_ascii(struct tty_stru
  		bs(vc);
  		return true;
  	case ASCII_HTAB:
@@ -3345,7 +3353,7 @@ SOFTWARE.
  
  		vc->state.x = find_next_bit(vc->vc_tab_stop,
  				min(vc->vc_cols - 1, VC_TABSTOPS_COUNT),
-@@ -2397,7 +2762,7 @@ static bool handle_ascii(struct tty_stru
+@@ -2397,7 +2770,7 @@ static bool handle_ascii(struct tty_stru
  		if (vc->state.x >= VC_TABSTOPS_COUNT)
  			vc->state.x = vc->vc_cols - 1;
  
@@ -3354,7 +3362,7 @@ SOFTWARE.
  		notify_write(vc, '\t');
  		return true;
  	case ASCII_LINEFEED:
-@@ -2533,7 +2898,11 @@ static void csi_DEC(struct tty_struct *t
+@@ -2533,7 +2906,11 @@ static void csi_DEC(struct tty_struct *t
  	case 'm':
  		clear_selection();
  		if (vc->vc_par[0])
@@ -3367,7 +3375,7 @@ SOFTWARE.
  		else
  			vc->vc_complement_mask = vc->vc_s_complement_mask;
  		break;
-@@ -2860,12 +3229,12 @@ static void do_con_trol(struct tty_struc
+@@ -2860,12 +3237,12 @@ static void do_con_trol(struct tty_struc
  		if (c == '8') {
  			/* DEC screen alignment test. kludge :-) */
  			vc->vc_video_erase_char =
@@ -3383,7 +3391,7 @@ SOFTWARE.
  		}
  		return;
  	case ESsetG0:	/* ESC ( */
-@@ -2900,8 +3269,9 @@ static void con_flush(struct vc_data *vc
+@@ -2900,8 +3277,9 @@ static void con_flush(struct vc_data *vc
  		return;
  
  	vc->vc_sw->con_putcs(vc, (u16 *)draw->from,
@@ -3395,7 +3403,7 @@ SOFTWARE.
  	draw->x = -1;
  }
  
-@@ -3026,11 +3396,6 @@ static inline unsigned char vc_invert_at
+@@ -3026,11 +3404,6 @@ static inline unsigned char vc_invert_at
  	if (!vc->vc_can_do_color)
  		return vc->vc_attr ^ 0x08;
  
@@ -3407,7 +3415,7 @@ SOFTWARE.
  	return   (vc->vc_attr & 0x88) |
  		((vc->vc_attr & 0x70) >> 4) |
  		((vc->vc_attr & 0x07) << 4);
-@@ -3086,7 +3451,7 @@ static bool vc_is_control(struct vc_data
+@@ -3086,7 +3459,7 @@ static bool vc_is_control(struct vc_data
  static void vc_con_rewind(struct vc_data *vc)
  {
  	if (vc->state.x && !vc->vc_need_wrap) {
@@ -3416,7 +3424,7 @@ SOFTWARE.
  		vc->state.x--;
  	}
  	vc->vc_need_wrap = 0;
-@@ -3157,8 +3522,8 @@ static int vc_process_ucs(struct vc_data
+@@ -3157,8 +3530,8 @@ static int vc_process_ucs(struct vc_data
  
  static int vc_get_glyph(struct vc_data *vc, int tc)
  {
@@ -3426,7 +3434,7 @@ SOFTWARE.
  
  	if (!(glyph & ~charmask))
  		return glyph;
-@@ -3167,7 +3532,8 @@ static int vc_get_glyph(struct vc_data *
+@@ -3167,7 +3540,8 @@ static int vc_get_glyph(struct vc_data *
  		return -1; /* nothing to display */
  
  	/* Glyph not found */
@@ -3436,7 +3444,7 @@ SOFTWARE.
  		/*
  		 * In legacy mode use the glyph we get by a 1:1 mapping.
  		 * This would make absolutely no sense with Unicode in mind, but do this for
-@@ -3199,7 +3565,7 @@ static int vc_con_write_normal(struct vc
+@@ -3199,7 +3573,7 @@ static int vc_con_write_normal(struct vc
  {
  	int next_c;
  	unsigned char vc_attr = vc->vc_attr;
@@ -3445,7 +3453,7 @@ SOFTWARE.
  	u8 width = 1;
  	bool inverse = false;
  
-@@ -3236,11 +3602,11 @@ static int vc_con_write_normal(struct vc
+@@ -3236,11 +3610,11 @@ static int vc_con_write_normal(struct vc
  		vc_uniscr_putc(vc, next_c);
  
  		if (himask)
@@ -3461,7 +3469,7 @@ SOFTWARE.
  
  		if (con_should_update(vc) && draw->x < 0) {
  			draw->x = vc->state.x;
-@@ -3248,10 +3614,10 @@ static int vc_con_write_normal(struct vc
+@@ -3248,10 +3622,10 @@ static int vc_con_write_normal(struct vc
  		}
  		if (vc->state.x == vc->vc_cols - 1) {
  			vc->vc_need_wrap = vc->vc_decawm;
@@ -3474,7 +3482,7 @@ SOFTWARE.
  		}
  
  		if (!--width)
-@@ -3507,13 +3873,15 @@ static void vt_console_print(struct cons
+@@ -3507,13 +3881,15 @@ static void vt_console_print(struct cons
  				continue;
  		}
  		vc_uniscr_putc(vc, c);
@@ -3492,7 +3500,7 @@ SOFTWARE.
  			vc->state.x++;
  		}
  	}
-@@ -4910,24 +5278,25 @@ void reset_palette(struct vc_data *vc)
+@@ -4910,24 +5286,25 @@ void reset_palette(struct vc_data *vc)
  #define max_font_width	64
  #define max_font_height	128
  #define max_font_glyphs	512
@@ -3525,7 +3533,7 @@ SOFTWARE.
  
  	scoped_guard(console_lock) {
  		if (vc->vc_mode != KD_TEXT)
-@@ -4935,12 +5304,21 @@ static int con_font_get(struct vc_data *
+@@ -4935,12 +5312,21 @@ static int con_font_get(struct vc_data *
  		if (!vc->vc_sw->con_font_get)
  			return -ENOSYS;
  
@@ -3549,7 +3557,7 @@ SOFTWARE.
  
  	if (op->data && font.charcount > op->charcount)
  		return -ENOSPC;
-@@ -4965,8 +5343,13 @@ static int con_font_set(struct vc_data *
+@@ -4965,8 +5351,13 @@ static int con_font_set(struct vc_data *
  
  	if (!op->data)
  		return -EINVAL;
@@ -3563,7 +3571,7 @@ SOFTWARE.
  	if (op->width <= 0 || op->width > max_font_width || !op->height ||
  	    op->height > max_font_height)
  		return -EINVAL;
-@@ -4975,8 +5358,7 @@ static int con_font_set(struct vc_data *
+@@ -4975,8 +5366,7 @@ static int con_font_set(struct vc_data *
  	size = DIV_ROUND_UP(op->width, 8) * vpitch * op->charcount;
  	if (size > max_font_size)
  		return -ENOSPC;
@@ -3573,7 +3581,7 @@ SOFTWARE.
  	if (IS_ERR(font.data))
  		return PTR_ERR(font.data);
  
-@@ -5053,17 +5435,28 @@ int con_font_op(struct vc_data *vc, stru
+@@ -5053,17 +5443,28 @@ int con_font_op(struct vc_data *vc, stru
   */
  
  /* used by selection */
@@ -3607,7 +3615,7 @@ SOFTWARE.
  u32 screen_glyph_unicode(const struct vc_data *vc, int n)
  {
  	u32 **uni_lines = vc->vc_uni_lines;
-@@ -5071,14 +5464,15 @@ u32 screen_glyph_unicode(const struct vc
+@@ -5071,14 +5472,15 @@ u32 screen_glyph_unicode(const struct vc
  	if (uni_lines)
  		return uni_lines[n / vc->vc_cols][n % vc->vc_cols];
  
@@ -3626,7 +3634,7 @@ SOFTWARE.
  }
  EXPORT_SYMBOL_GPL(screen_pos);
  
-@@ -5096,16 +5490,31 @@ void putconsxy(struct vc_data *vc, unsig
+@@ -5096,16 +5498,31 @@ void putconsxy(struct vc_data *vc, unsig
  	set_cursor(vc);
  }
  
@@ -4242,7 +4250,37 @@ SOFTWARE.
  	}
 --- a/drivers/video/fbdev/core/bitblit.c
 +++ b/drivers/video/fbdev/core/bitblit.c
-@@ -78,18 +78,17 @@ static inline void bit_putcs_aligned(str
+@@ -23,6 +23,19 @@
+ /*
+  * Accelerated handlers.
+  */
++/* Byte @i of a glyph's @row, moved @shift pixels right (left if negative) */
++static u8 shifted_byte(const u8 *row, int width, int i, int shift)
++{
++	int pos = i * 8 - shift, byte = pos >> 3;
++	u16 bits = 0;
++
++	if (byte >= 0 && byte < width)
++		bits = row[byte] << 8;
++	if (byte >= -1 && byte < width - 1)
++		bits |= row[byte + 1];
++	return bits >> (8 - (pos & 7));
++}
++
+ static void update_attr(u8 *dst, const u8 *src, int attribute, struct vc_data *vc)
+ {
+ 	int i, offset = (vc->vc_font.height < 10) ? 1 : 2;
+@@ -33,6 +46,9 @@ static void update_attr(u8 *dst, const u
+ 	offset = cellsize - (offset * width);
+ 	for (i = 0; i < cellsize; i++) {
+ 		c = src[i];
++		if (attribute & FBCON_ATTRIBUTE_ITALIC)	/* 1 pixel in 4 rows */
++			c = shifted_byte(src + i - i % width, width, i % width,
++					 ((int)vc->vc_font.height / 2 - i / width) >> 2);
+ 		if (attribute & FBCON_ATTRIBUTE_UNDERLINE && i >= offset)
+ 			c = 0xff;
+ 		if (attribute & FBCON_ATTRIBUTE_BOLD)
+@@ -78,18 +94,17 @@ static inline void bit_putcs_aligned(str
  				     u32 d_pitch, u32 s_pitch, u32 cellsize,
  				     struct fb_image *image, u8 *buf, u8 *dst)
  {
@@ -4264,7 +4302,7 @@ SOFTWARE.
  		if (attr) {
  			update_attr(buf, src, attr, vc);
  			src = buf;
-@@ -115,15 +114,15 @@ static inline void bit_putcs_unaligned(s
+@@ -115,15 +130,15 @@ static inline void bit_putcs_unaligned(s
  				       struct fb_image *image, u8 *buf,
  				       u8 *dst)
  {
@@ -4282,7 +4320,7 @@ SOFTWARE.
  
  		if (ch >= charcnt)
  			ch = 0;
-@@ -160,7 +159,7 @@ static void bit_putcs(struct vc_data *vc
+@@ -160,7 +175,7 @@ static void bit_putcs(struct vc_data *vc
  	u32 scan_align = info->pixmap.scan_align - 1;
  	u32 buf_align = info->pixmap.buf_align - 1;
  	u32 mod = vc->vc_font.width % 8, cnt, pitch, size;
@@ -4291,7 +4329,7 @@ SOFTWARE.
  	u8 *dst, *buf = NULL;
  
  	image.fg_color = fg;
-@@ -217,7 +216,7 @@ static void bit_putcs(struct vc_data *vc
+@@ -217,7 +232,7 @@ static void bit_putcs(struct vc_data *vc
  
  		image.dx += cnt * vc->vc_font.width;
  		count -= cnt;
@@ -4300,7 +4338,7 @@ SOFTWARE.
  	}
  
  	/* buf is always NULL except when in monochrome mode, so in this case
-@@ -264,7 +263,7 @@ static void bit_cursor(struct vc_data *v
+@@ -264,7 +279,7 @@ static void bit_cursor(struct vc_data *v
  {
  	struct fb_cursor cursor;
  	struct fbcon_par *par = info->fbcon_par;
@@ -4309,7 +4347,7 @@ SOFTWARE.
  	int w = DIV_ROUND_UP(vc->vc_font.width, 8), c;
  	int y = real_y(par->p, vc->state.y);
  	int attribute, use_sw = vc->vc_cursor_type & CUR_SW;
-@@ -276,8 +275,8 @@ static void bit_cursor(struct vc_data *v
+@@ -276,8 +291,8 @@ static void bit_cursor(struct vc_data *v
  	if (!vc->vc_font.data)
  		return;
  
@@ -4366,7 +4404,7 @@ SOFTWARE.
  
  	switch (depth) {
  	case 1:
-@@ -379,22 +384,78 @@ static int get_color(struct vc_data *vc,
+@@ -379,22 +384,89 @@ static int get_color(struct vc_data *vc,
  	return color;
  }
  
@@ -4424,18 +4462,29 @@ SOFTWARE.
  	return get_color(vc, info, c, false);
  }
  
-+/* Get the colors to draw character @c with. @rgb may be NULL. */
++/*
++ * Get the colors to draw character @c with, and tell get_attribute() about
++ * underline and italic. @rgb may be NULL.
++ */
 +static void fbcon_get_colors(struct vc_data *vc, struct fb_info *info, u32 c,
 +			     const struct vc_rgb *rgb, int *fg, int *bg)
 +{
++	struct fbcon_par *par = info->fbcon_par;
++
 +	*fg = get_fg_color(vc, info, c);
 +	*bg = get_bg_color(vc, info, c);
++	par->rgb_attribute = 0;
 +
 +	if (!rgb || console_blanked || !fbcon_can_do_rgb(info))
 +		return;
 +
 +	*fg = fbcon_rgb_color(info, rgb->fg, FB_PSEUDO_PALETTE_FG, *fg);
 +	*bg = fbcon_rgb_color(info, rgb->bg, FB_PSEUDO_PALETTE_BG, *bg);
++
++	if (rgb->fg & VC_RGB_UNDERLINE)
++		par->rgb_attribute |= FBCON_ATTRIBUTE_UNDERLINE;
++	if (rgb->fg & VC_RGB_ITALIC)
++		par->rgb_attribute |= FBCON_ATTRIBUTE_ITALIC;
 +}
 +
  static void fb_flashcursor(struct work_struct *work)
@@ -4448,7 +4497,7 @@ SOFTWARE.
  	bool enable;
  	int ret;
  
-@@ -419,11 +480,11 @@ static void fb_flashcursor(struct work_s
+@@ -419,11 +491,11 @@ static void fb_flashcursor(struct work_s
  		return;
  	}
  
@@ -4464,7 +4513,7 @@ SOFTWARE.
  
  	/*
  	 * Re-arm under console_lock so that a concurrent
-@@ -572,6 +633,15 @@ static int __init fb_console_setup(char
+@@ -572,6 +644,15 @@ static int __init fb_console_setup(char
  			continue;
  		}
  
@@ -4480,7 +4529,7 @@ SOFTWARE.
  		if (!strncmp(options, "margin:", 7)) {
  			options += 7;
  			if (*options)
-@@ -686,7 +756,9 @@ static void fbcon_prepare_logo(struct vc
+@@ -686,7 +767,9 @@ static void fbcon_prepare_logo(struct vc
  	 * if black and white framebuffer.
  	 */
  	if (fb_get_color_depth(&info->var, &info->fix) == 1)
@@ -4491,7 +4540,7 @@ SOFTWARE.
  	logo_height = fb_prepare_logo(info, par->rotate);
  	logo_lines = DIV_ROUND_UP(logo_height, vc->vc_font.height);
  	logo_lines = min(logo_lines, rows);
-@@ -699,27 +771,33 @@ static void fbcon_prepare_logo(struct vc
+@@ -699,27 +782,33 @@ static void fbcon_prepare_logo(struct vc
  	q = (unsigned short *) (vc->vc_origin +
  				vc->vc_size_row * rows);
  	step = logo_lines * cols;
@@ -4535,7 +4584,7 @@ SOFTWARE.
  		}
  		if (!save) {
  			int lines;
-@@ -731,9 +809,9 @@ static void fbcon_prepare_logo(struct vc
+@@ -731,9 +820,9 @@ static void fbcon_prepare_logo(struct vc
  			vc->vc_pos += lines * vc->vc_size_row;
  		}
  	}
@@ -4548,7 +4597,7 @@ SOFTWARE.
  
  	if (con_is_visible(vc) && vc->vc_mode == KD_TEXT) {
  		fbcon_clear_margins(vc, 0);
-@@ -744,7 +822,7 @@ static void fbcon_prepare_logo(struct vc
+@@ -744,7 +833,7 @@ static void fbcon_prepare_logo(struct vc
  		q = (unsigned short *) (vc->vc_origin +
  					vc->vc_size_row *
  					rows);
@@ -4557,7 +4606,7 @@ SOFTWARE.
  		vc->state.y += logo_lines;
  		vc->vc_pos += logo_lines * vc->vc_size_row;
  		kfree(save);
-@@ -1186,14 +1264,11 @@ static void fbcon_init(struct vc_data *v
+@@ -1186,14 +1275,11 @@ static void fbcon_init(struct vc_data *v
  	}
  
  	vc->vc_can_do_color = (fb_get_color_depth(&info->var, &info->fix)!=1);
@@ -4577,7 +4626,7 @@ SOFTWARE.
  
  	if (!*svc->uni_pagedict_loc)
  		con_set_default_unimap(svc);
-@@ -1278,7 +1353,9 @@ static void fbcon_free_font(struct fbcon
+@@ -1278,7 +1364,9 @@ static void fbcon_free_font(struct fbcon
  	}
  }
  
@@ -4587,7 +4636,7 @@ SOFTWARE.
  
  static void fbcon_release_all(void)
  {
-@@ -1334,8 +1411,10 @@ finished:
+@@ -1334,8 +1422,10 @@ finished:
  	fbcon_free_font(p);
  	vc->vc_font.data = NULL;
  
@@ -4598,7 +4647,7 @@ SOFTWARE.
  
  	if (!con_is_bound(&fb_con))
  		fbcon_release_all();
-@@ -1397,8 +1476,9 @@ static void __fbcon_clear(struct vc_data
+@@ -1397,8 +1487,9 @@ static void __fbcon_clear(struct vc_data
  		fbcon_clear_margins(vc, 0);
  	}
  
@@ -4610,7 +4659,7 @@ SOFTWARE.
  	/* Split blits that cross physical y_wrap boundary */
  
  	y_break = p->vrows - p->yscroll;
-@@ -1417,17 +1497,45 @@ static void fbcon_clear(struct vc_data *
+@@ -1417,17 +1508,45 @@ static void fbcon_clear(struct vc_data *
  	__fbcon_clear(vc, sy, sx, 1, width);
  }
  
@@ -4661,7 +4710,7 @@ SOFTWARE.
  }
  
  static void fbcon_clear_margins(struct vc_data *vc, int bottom_only)
-@@ -1443,7 +1551,8 @@ static void fbcon_cursor(struct vc_data
+@@ -1443,7 +1562,8 @@ static void fbcon_cursor(struct vc_data
  {
  	struct fb_info *info = fbcon_info_from_console(vc->vc_num);
  	struct fbcon_par *par = info->fbcon_par;
@@ -4671,7 +4720,7 @@ SOFTWARE.
  
  	par->cur_blink_jiffies = msecs_to_jiffies(vc->vc_cur_blink_ms);
  
-@@ -1460,9 +1569,9 @@ static void fbcon_cursor(struct vc_data
+@@ -1460,9 +1580,9 @@ static void fbcon_cursor(struct vc_data
  	if (!par->bitops->cursor)
  		return;
  
@@ -4684,7 +4733,7 @@ SOFTWARE.
  }
  
  static int scrollback_phys_max = 0;
-@@ -1507,16 +1616,13 @@ static void fbcon_set_disp(struct fb_inf
+@@ -1507,16 +1627,13 @@ static void fbcon_set_disp(struct fb_inf
  	var->xoffset = info->var.xoffset;
  	fb_set_var(info, var);
  	par->var = info->var;
@@ -4708,7 +4757,7 @@ SOFTWARE.
  	if (!*svc->uni_pagedict_loc)
  		con_set_default_unimap(svc);
  	if (!*vc->uni_pagedict_loc)
-@@ -1675,25 +1781,28 @@ static void fbcon_redraw_move(struct vc_
+@@ -1675,25 +1792,28 @@ static void fbcon_redraw_move(struct vc_
  	while (count--) {
  		unsigned short *start = s;
  		unsigned short *le = advance_row(s, 1);
@@ -4746,7 +4795,7 @@ SOFTWARE.
  		dy++;
  	}
  }
-@@ -1704,37 +1813,38 @@ static void fbcon_redraw_blit(struct vc_
+@@ -1704,37 +1824,38 @@ static void fbcon_redraw_blit(struct vc_
  	int offset = ycount * vc->vc_cols;
  	unsigned short *d = (unsigned short *)
  	    (vc->vc_origin + vc->vc_size_row * line);
@@ -4797,7 +4846,7 @@ SOFTWARE.
  		if (ycount > 0)
  			line++;
  		else {
-@@ -1750,43 +1860,56 @@ static void fbcon_redraw(struct vc_data
+@@ -1750,43 +1871,56 @@ static void fbcon_redraw(struct vc_data
  {
  	unsigned short *d = (unsigned short *)
  	    (vc->vc_origin + vc->vc_size_row * line);
@@ -4873,7 +4922,7 @@ SOFTWARE.
  		if (offset > 0)
  			line++;
  		else {
-@@ -1890,11 +2013,14 @@ static bool fbcon_scroll(struct vc_data
+@@ -1890,11 +2024,14 @@ static bool fbcon_scroll(struct vc_data
  			fbcon_redraw_blit(vc, info, p, t, b - t - count,
  				     count);
  			__fbcon_clear(vc, b - count, 0, count, vc->vc_cols);
@@ -4889,7 +4938,7 @@ SOFTWARE.
  			return true;
  
  		case SCROLL_WRAP_MOVE:
-@@ -1961,11 +2087,14 @@ static bool fbcon_scroll(struct vc_data
+@@ -1961,11 +2098,14 @@ static bool fbcon_scroll(struct vc_data
  			fbcon_redraw(vc, t, b - t - count,
  				     count * vc->vc_cols);
  			__fbcon_clear(vc, b - count, 0, count, vc->vc_cols);
@@ -4905,7 +4954,7 @@ SOFTWARE.
  			return true;
  		}
  		break;
-@@ -1978,11 +2107,14 @@ static bool fbcon_scroll(struct vc_data
+@@ -1978,11 +2118,14 @@ static bool fbcon_scroll(struct vc_data
  			fbcon_redraw_blit(vc, info, p, b - 1, b - t - count,
  				     -count);
  			__fbcon_clear(vc, t, 0, count, vc->vc_cols);
@@ -4921,7 +4970,7 @@ SOFTWARE.
  			return true;
  
  		case SCROLL_WRAP_MOVE:
-@@ -2047,11 +2179,14 @@ static bool fbcon_scroll(struct vc_data
+@@ -2047,11 +2190,14 @@ static bool fbcon_scroll(struct vc_data
  			fbcon_redraw(vc, b - 1, b - t - count,
  				     -count * vc->vc_cols);
  			__fbcon_clear(vc, t, 0, count, vc->vc_cols);
@@ -4937,7 +4986,7 @@ SOFTWARE.
  			return true;
  		}
  	}
-@@ -2190,6 +2325,7 @@ static bool fbcon_switch(struct vc_data
+@@ -2190,6 +2336,7 @@ static bool fbcon_switch(struct vc_data
  	if (logo_shown >= 0) {
  		struct vc_data *conp2 = vc_cons[logo_shown].d;
  
@@ -4945,7 +4994,7 @@ SOFTWARE.
  		if (conp2->vc_top == logo_lines
  		    && conp2->vc_bottom == conp2->vc_rows)
  			conp2->vc_top = 0;
-@@ -2256,10 +2392,9 @@ static bool fbcon_switch(struct vc_data
+@@ -2256,10 +2403,9 @@ static bool fbcon_switch(struct vc_data
  	}
  
  	vc->vc_can_do_color = (fb_get_color_depth(&info->var, &info->fix)!=1);
@@ -4959,7 +5008,7 @@ SOFTWARE.
  
  	updatescrollmode(p, info, vc);
  
-@@ -2296,7 +2431,7 @@ static bool fbcon_switch(struct vc_data
+@@ -2296,7 +2442,7 @@ static bool fbcon_switch(struct vc_data
  		update_region(vc,
  			      vc->vc_origin + vc->vc_size_row * vc->vc_top,
  			      vc->vc_size_row * (vc->vc_bottom -
@@ -4968,7 +5017,7 @@ SOFTWARE.
  		return false;
  	}
  	return true;
-@@ -2306,14 +2441,16 @@ static void fbcon_generic_blank(struct v
+@@ -2306,14 +2452,16 @@ static void fbcon_generic_blank(struct v
  				int blank)
  {
  	if (blank) {
@@ -4988,7 +5037,7 @@ SOFTWARE.
  	}
  }
  
-@@ -2367,71 +2504,66 @@ static int fbcon_get_font(struct vc_data
+@@ -2367,71 +2515,66 @@ static int fbcon_get_font(struct vc_data
  	font->height = vc->vc_font.height;
  	if (font->height > vpitch)
  		return -ENOSPC;
@@ -5090,7 +5139,7 @@ SOFTWARE.
  
  static int fbcon_do_set_font(struct vc_data *vc, int w, int h, int charcount,
  			     font_data_t *data)
-@@ -2442,7 +2574,9 @@ static int fbcon_do_set_font(struct vc_d
+@@ -2442,7 +2585,9 @@ static int fbcon_do_set_font(struct vc_d
  	int resize, ret, old_width, old_height, old_charcount;
  	font_data_t *old_fontdata = p->fontdata;
  	const u8 *old_data = vc->vc_font.data;
@@ -5100,7 +5149,7 @@ SOFTWARE.
  #ifdef CONFIG_FRAMEBUFFER_CONSOLE_ROTATION
  	struct fbcon_rotated saved_rotated = { };
  	bool rotated_saved = false;
-@@ -2460,10 +2594,13 @@ static int fbcon_do_set_font(struct vc_d
+@@ -2460,10 +2605,13 @@ static int fbcon_do_set_font(struct vc_d
  	vc->vc_font.width = w;
  	vc->vc_font.height = h;
  	vc->vc_font.charcount = charcount;
@@ -5117,7 +5166,7 @@ SOFTWARE.
  
  	/*
  	 * Select the console's blitting state and update par->rotated to
-@@ -2528,11 +2665,13 @@ err_out:
+@@ -2528,11 +2676,13 @@ err_out:
  	vc->vc_font.height = old_height;
  	vc->vc_font.charcount = old_charcount;
  
@@ -5131,7 +5180,7 @@ SOFTWARE.
  
  	/*
  	 * Re-select the blitting type, which re-uploads the font map on
-@@ -2547,8 +2686,9 @@ err_out:
+@@ -2547,8 +2697,9 @@ err_out:
  }
  
  /*
@@ -5143,7 +5192,7 @@ SOFTWARE.
   */
  
  static int fbcon_set_font(struct vc_data *vc, const struct console_font *font,
-@@ -2561,10 +2701,18 @@ static int fbcon_set_font(struct vc_data
+@@ -2561,10 +2712,18 @@ static int fbcon_set_font(struct vc_data
  	int i, ret;
  	font_data_t *new_data;
  
@@ -5164,7 +5213,7 @@ SOFTWARE.
  
  	/* font bigger than screen resolution ? */
  	if (w > FBCON_SWAP(info->var.rotate, info->var.xres, info->var.yres) ||
-@@ -2665,19 +2813,23 @@ static void fbcon_set_palette(struct vc_
+@@ -2665,19 +2824,23 @@ static void fbcon_set_palette(struct vc_
  
  /* As we might be inside of softback, we may work with non-contiguous buffer,
     that's why we have to use a separate routine. */
@@ -5197,7 +5246,7 @@ SOFTWARE.
  	}
  }
  
-@@ -3382,6 +3534,23 @@ err:
+@@ -3382,6 +3545,23 @@ err:
  	return count;
  }
  
@@ -5221,7 +5270,7 @@ SOFTWARE.
  static DEVICE_ATTR_RW(cursor_blink);
  static DEVICE_ATTR_RW(rotate);
  static DEVICE_ATTR_WO(rotate_all);
-@@ -3390,6 +3559,9 @@ static struct attribute *fbcon_device_at
+@@ -3390,6 +3570,9 @@ static struct attribute *fbcon_device_at
  	&dev_attr_cursor_blink.attr,
  	&dev_attr_rotate.attr,
  	&dev_attr_rotate_all.attr,
@@ -5233,7 +5282,15 @@ SOFTWARE.
  
 --- a/drivers/video/fbdev/core/fbcon.h
 +++ b/drivers/video/fbdev/core/fbcon.h
-@@ -113,12 +113,6 @@ struct fbcon_par {
+@@ -96,6 +96,7 @@ struct fbcon_par {
+ 	int    cursor_reset;
+ 	int    blank_state;
+ 	int    graphics;
++	int    rgb_attribute;		/* FBCON_ATTRIBUTE_* for direct colors */
+ 	bool   initialized;
+ 	bool   cursor_blink_on;
+ 	int    rotate;
+@@ -113,12 +114,6 @@ struct fbcon_par {
       *  Attribute Decoding
       */
  
@@ -5246,21 +5303,30 @@ SOFTWARE.
  /* Monochrome */
  #define attr_bold(s) \
  	((s) & 0x200)
-@@ -225,10 +219,13 @@ static inline int real_y(struct fbcon_di
+@@ -215,6 +210,7 @@ void fbcon_fill_cursor_mask(struct fbcon
+ #define FBCON_ATTRIBUTE_UNDERLINE 1
+ #define FBCON_ATTRIBUTE_REVERSE   2
+ #define FBCON_ATTRIBUTE_BOLD      4
++#define FBCON_ATTRIBUTE_ITALIC    8	/* not with rotation */
+ 
+ static inline int real_y(struct fbcon_display *p, int ypos)
+ {
+@@ -225,9 +221,13 @@ static inline int real_y(struct fbcon_di
  }
  
  
 -static inline int get_attribute(struct fb_info *info, u16 c)
 +static inline int get_attribute(struct vc_data *vc, struct fb_info *info, u32 c)
  {
- 	int attribute = 0;
- 
+-	int attribute = 0;
++	struct fbcon_par *par = info->fbcon_par;
++	int attribute = par->rgb_attribute;
++
 +	/* the attr_ macros are for an attribute in bits 8 to 15 */
 +	c = ((c & vc->vc_attr_mask) >> vc->vc_attr_shift_pos) << 8;
-+
+ 
  	if (fb_get_color_depth(&info->var, &info->fix) == 1) {
  		if (attr_underline(c))
- 			attribute |= FBCON_ATTRIBUTE_UNDERLINE;
 --- a/drivers/video/fbdev/core/fbcon_ccw.c
 +++ b/drivers/video/fbdev/core/fbcon_ccw.c
 @@ -138,7 +138,7 @@ static void ccw_putcs(struct vc_data *vc
@@ -5351,7 +5417,7 @@ SOFTWARE.
  #include <linux/vt.h>
  #include <linux/wait.h>
  #include <linux/workqueue.h>
-@@ -29,11 +30,34 @@ enum vc_intensity {
+@@ -29,11 +30,38 @@ enum vc_intensity {
  	VCI_MASK = 0x3,
  };
  
@@ -5366,6 +5432,10 @@ SOFTWARE.
 +/* Colours in struct vc_rgb. 0 means: use the colour in the screen buffer. */
 +#define VC_RGB_DIRECT		0x01000000	/* 0xRRGGBB in the low 24 bits */
 +#define VC_RGB_INDEX		0x02000000	/* palette entry in the low 4 bits */
++/* Added to a foreground that is not 0, also to an inverted one */
++#define VC_RGB_UNDERLINE	0x04000000
++#define VC_RGB_ITALIC		0x08000000
++#define VC_RGB_MARKS		(VC_RGB_UNDERLINE | VC_RGB_ITALIC)
 +
 +/**
 + * struct vc_rgb -- colours of a cell beyond the 16 in the screen buffer
@@ -5386,7 +5456,7 @@ SOFTWARE.
   * @Gx_charset: what's G0/G1 slot set to (like GRAF_MAP, LAT1_MAP)
   * @charset: what character set to use (0=G0 or 1=G1)
   * @intensity: see enum vc_intensity for values
-@@ -46,6 +70,7 @@ struct vc_state {
+@@ -46,6 +74,7 @@ struct vc_state {
  	unsigned int	x, y;
  
  	unsigned char	color;
@@ -5394,7 +5464,7 @@ SOFTWARE.
  
  	unsigned char	Gx_charset[2];
  	unsigned int	charset		: 1;
-@@ -110,7 +135,7 @@ unsigned int vc_font_size(const struct v
+@@ -110,7 +139,7 @@ unsigned int vc_font_size(const struct v
   * (vc_origin +            |                      |  \ EMPTY, to be filled by
   *  vc_screenbuf_size)     |                      |  / vc_video_erase_char
   *                         +----------------------+-'
@@ -5403,7 +5473,7 @@ SOFTWARE.
   *                         <---- vc_size_row ----->
   *
   * Note that every character in the console buffer is accompanied with an
-@@ -144,13 +169,16 @@ struct vc_data {
+@@ -144,13 +173,16 @@ struct vc_data {
  	unsigned char	vc_halfcolor;		/* Color for half intensity mode */
  	/* cursor */
  	unsigned int	vc_cursor_type;
@@ -5424,7 +5494,7 @@ SOFTWARE.
  	/* VT terminal data */
  	unsigned int	vc_state;		/* Escape sequence parser state */
  	unsigned int	vc_npar,vc_par[NPAR];	/* Parameters of current escape sequence */
-@@ -171,6 +199,7 @@ struct vc_data {
+@@ -171,6 +203,7 @@ struct vc_data {
  	unsigned int	vc_priv		: 3;
  	unsigned int	vc_need_wrap	: 1;
  	unsigned int	vc_can_do_color	: 1;
@@ -5432,7 +5502,7 @@ SOFTWARE.
  	unsigned int	vc_report_mouse : 2;
  	unsigned int	vc_bracketed_paste : 1;
  	unsigned char	vc_utf		: 1;	/* Unicode UTF-8 encoding */
-@@ -178,7 +207,7 @@ struct vc_data {
+@@ -178,7 +211,7 @@ struct vc_data {
  		 int	vc_utf_char;
  	DECLARE_BITMAP(vc_tab_stop, VC_TABSTOPS_COUNT);	/* Tab stops. 256 columns. */
  	unsigned char   vc_palette[16*3];       /* Colour palette for VGA+ */
@@ -5441,7 +5511,7 @@ SOFTWARE.
  	unsigned int	vc_bell_pitch;		/* Console bell pitch */
  	unsigned int	vc_bell_duration;	/* Console bell duration */
  	unsigned short	vc_cur_blink_ms;	/* Cursor blink duration */
-@@ -190,6 +219,12 @@ struct vc_data {
+@@ -190,6 +223,12 @@ struct vc_data {
  	u32		**vc_saved_uni_lines;
  	unsigned int	vc_saved_cols;
  	unsigned int	vc_saved_rows;
@@ -5454,7 +5524,7 @@ SOFTWARE.
  	/* additional information is in vt_kern.h */
  };
  
-@@ -217,10 +252,37 @@ extern void vc_SAK(struct work_struct *w
+@@ -217,10 +256,37 @@ extern void vc_SAK(struct work_struct *w
  #define CUR_SW				0x000010
  #define CUR_ALWAYS_BG			0x000020
  #define CUR_INVERT_FG_BG		0x000040

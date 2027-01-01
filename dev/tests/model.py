@@ -20,6 +20,10 @@ class S:                                         # attributes
 def show(c): return pal(c) if isinstance(c,int) else pal(c[1]) if c[0]=='b' else c
 class Term:
     def __init__(t,cols,rows): t.c,t.r=cols,rows; t.s=S(); t.saved=t.s.copy(); t.top,t.bot=0,rows; t.nw=False; t.scnm=False; t.alt=None; t.out=[]; t.g=[t.blank() for _ in range(rows)]
+    def marks(t):
+        """(underline, italic) as drawn: only where the foreground is not one of the 16 colours in the cell."""
+        s=t.s; n=lambda c: not isinstance(c,int)
+        return (s.ul,s.it) if n(s.fg) or n(s.bg) and s.rev^t.scnm else (False,False)
     def attr(t):
         s=t.s; f,b=s.fg,s.bg; ext=not(isinstance(f,int) and isinstance(b,int)); rev=s.rev^t.scnm
         if ext and rev:
@@ -34,7 +38,7 @@ class Term:
         elif s.half and f[0]!='b': f=tuple(v//2 for v in f)
         return show(f),show(b)
     def blank(t):
-        s=t.s; return [(' ',(0,0,0),show(s.fg if t.scnm else s.bg))]*t.c
+        s=t.s; return [(' ',(0,0,0),show(s.fg if t.scnm else s.bg),False,False)]*t.c
     def scroll(t,top,bot,up,n):
         if top+n>=bot: n=bot-top-1
         if bot>t.r or top>=bot or n<1: return
@@ -48,7 +52,7 @@ class Term:
         t.out.append(w)
         for ch in w:
             if t.nw: t.s.x=0; t.lf()
-            t.g[t.s.y][t.s.x]=(ch,*t.attr())
+            t.g[t.s.y][t.s.x]=(ch,*t.attr(),*t.marks())
             if t.s.x==t.c-1: t.nw=True
             else: t.s.x+=1
     def go(t,x,y): t.s.x=min(max(x,0),t.c-1); t.s.y=min(max(y,0),t.r-1); t.nw=False
@@ -109,8 +113,14 @@ class Font:
     """Glyphs as the VM shows them. Row 0 must show CHARS in white on black."""
     CHARS="Ag#_ M@"
     def __init__(f,img,w,h): f.w,f.h=w,h; f.m={c:img.crop((i*w,0,i*w+w,h)).convert("L").point(lambda v:255 if v>60 else 0) for i,c in enumerate(f.CHARS)}; f.cache={}
+    def shape(f,ch,ul,it):
+        m=f.m[ch].copy()
+        if it:
+            for y in range(f.h): m.paste(0,(0,y,f.w,y+1)); m.paste(f.m[ch].crop((0,y,f.w,y+1)),((f.h//2-y)//4,y))
+        if ul: m.paste(255,(0,f.h-(1 if f.h<10 else 2),f.w,f.h))
+        return m
     def cell(f,c):
-        if c not in f.cache: f.cache[c]=Image.composite(Image.new("RGB",(f.w,f.h),c[1]),Image.new("RGB",(f.w,f.h),c[2]),f.m[c[0]])
+        if c not in f.cache: f.cache[c]=Image.composite(Image.new("RGB",(f.w,f.h),c[1]),Image.new("RGB",(f.w,f.h),c[2]),f.shape(c[0],*c[3:]))
         return f.cache[c]
     def draw(f,t,size):
         im=Image.new("RGB",size)

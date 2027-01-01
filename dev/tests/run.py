@@ -68,9 +68,34 @@ def regress_base(): return hashes("base")
 def regress_off(): return hashes("off")
 def regress_param(): return hashes("fast","fbcon=truecolor:off")
 
+def marks(w,h):
+    """Underline and italic on direct colours, also with a font whose width is no multiple of 8."""
+    vm=VM("debug"); vm.cmd("vt",1); _,_,n,d=psf512(); T=f"marks{w}x{h}-"; b=(w+7)//8; mask=(0xffff<<(16-w)&0xffff).to_bytes(2,"big")
+    vm.cmd("font",1,w,h,n,data=b"".join(bytes(v&m for v,m in zip(d[g*64+y*2:g*64+y*2+b],mask)) if y<4+h else bytes(b) for g in range(n) for y in range(4,36)))  # always 32 rows
+    vm.write(1,CLR); f=calibrate(vm,w,h); size=vm.shot().size; t=Term(size[0]//w,size[1]//h); t.out=[CLR]; s=t.s; cells=[]
+    for fg,q in ((1,34),((9,200,9),"38;2;9;200;9"),(("b",9),"94")):
+        # VGA number 1 is blue, ANSI 34 and 94
+        for bg,qb in ((0,49),((90,0,40),"48;2;90;0;40")):
+            for m in range(8):
+                s.fg,s.bg=fg,bg; s.ul,s.it,s.rev=bool(m&1),bool(m&2),bool(m&4)
+                t.out.append(f"\x1b[0;{q};{qb}{';4'*s.ul}{';3'*s.it}{';7'*s.rev}m"); cells.append((t.s.x,t.s.y)); t.text("A#gM@ ")
+    vm.write(1,"".join(t.out)); want=f.draw(t,size); same(T+"draw",vm.shot(),want); vm.redraw(); same(T+"redraw",vm.shot(),want)
+    for i,(x,y) in enumerate(cells):    # the cursor shows, leaves nothing behind, and keeps the line and the slant
+        vm.write(1,f"\x1b[{y+1};{x+1}H\x1b[?8c\x1b[?25h"); box=(x*w,y*h,(x+1)*w,(y+1)*h); k=want.crop(box).tobytes()
+        seen=set(); end=time.time()+3
+        while time.time()<end and not any(v!=k for v in seen): seen.add(vm._shot().crop(box).tobytes())
+        check(T+f"cursor{i}",any(v!=k for v in seen)); vm.write(1,HIDE); same(T+f"cursor{i}-gone",vm.shot(),want)
+    vm.write(1,"\x1b[?0c"); vm.cmd("sel",1,1,1,t.c,2,0); im=vm.shot()
+    inv=[[(c[0],c[2],c[1],*c[3:]) if y<2 and (c[3] or c[4]) else None for c in l] for y,l in enumerate(t.g)]
+    for y,l in enumerate(inv):
+        for x,c in enumerate(l):
+            if c: check(T+"sel",im.crop((x*w,y*h,(x+1)*w,(y+1)*h)).tobytes()==f.cell(c).tobytes(),f"cell {x},{y}")
+    vm.cmd("sel",1,1,1,1,1,4); same(T+"sel-clear",vm.shot(),want)
+    vm.cmd("sel",1,1,1,t.c,2,0); vm.redraw(); same(T+"sel-switch",vm.shot(),want)   # switching consoles ends the selection
+    return vm,"done"
 def rotate():
     """Upside down must be the same picture, turned."""
-    s=CLR+"".join("\x1b[38;2;%d;9;200;48;2;9;%d;80mAg"%(i%256,i*7%256) for i in range(3072))+"\x1b[H\x1b[3M\x1b[20;9H\x1b[48;2;1;2;3mxx\x1b[5X"; ims=[]
+    s=CLR+"".join("\x1b[38;2;%d;9;200;48;2;9;%d;80;%dmAg"%(i%256,i*7%256,(24,4)[i%5==0]) for i in range(3072))+"\x1b[H\x1b[3M\x1b[20;9H\x1b[48;2;1;2;3mxx\x1b[5X"; ims=[]
     for app in ("","fbcon=rotate:2"):
         vm=VM("legacy",app); vm.cmd("vt",1); vm.write(1,s); ims.append(vm.shot())
         if not app: check("rotate-0",not vm.close()[0])
@@ -212,7 +237,7 @@ def theme_param():
     return theme("nord"," ".join(f"vt.default_{n}="+",".join(map(str,v)) for n,v in zip(("red","grn","blu"),w)),w)
 
 GROUPS={**{f"fuzz256-{i}":(fuzz,"debug",0,i,45) for i in range(2)},**{f"fuzz512-{i}":(fuzz,"debug",1,10+i,45) for i in range(2)},"fuzzfast":(fuzz,"fast",1,99,45),
- "regress-base":(regress_base,),"regress-off":(regress_off,),"regress-param":(regress_param,),"targeted256":(targeted,0),"targeted512":(targeted,1),"nomem":(nomem,),"rotate":(rotate,),**{"theme-"+n:(theme,n) for n in THEMES},"theme-param":(theme_param,),"legacy":(fuzz,"legacy",1,5,25)}
+ "regress-base":(regress_base,),"regress-off":(regress_off,),"regress-param":(regress_param,),"targeted256":(targeted,0),"targeted512":(targeted,1),"nomem":(nomem,),**{f"marks{w}":(marks,w,h) for w,h in ((8,16),(12,24),(16,24))},"rotate":(rotate,),**{"theme-"+n:(theme,n) for n in THEMES},"theme-param":(theme_param,),"legacy":(fuzz,"legacy",1,5,25)}
 SPEED={**{f"mutant{i}":(fuzz,f"m{i}",i%2,7,25) for i in range(1,5)},**{f"speed-{k}{i}":(speed,k) for i in (1,2) for k in ("base","off","fast")}}
 def run(name):
     fails.clear(); vm=None; t=time.time(); fn,*a={**GROUPS,**SPEED}[name]; res=None; pr=[]

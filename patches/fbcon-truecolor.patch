@@ -29,11 +29,9 @@ index a98a5cb..8f1af49 100644
  D. Attaching, Detaching and Unloading
  =====================================
  
-diff --git a/drivers/gpu/drm/drm_fb_helper.c b/drivers/gpu/drm/drm_fb_helper.c
-index 0817b63..98648b2 100644
 --- a/drivers/gpu/drm/drm_fb_helper.c
 +++ b/drivers/gpu/drm/drm_fb_helper.c
-@@ -1588,6 +1588,7 @@ static void drm_fb_helper_fill_var(struct fb_info *info,
+@@ -1588,6 +1588,7 @@ static void drm_fb_helper_fill_var(struc
  	}
  
  	info->pseudo_palette = fb_helper->pseudo_palette;
@@ -41,8 +39,6 @@ index 0817b63..98648b2 100644
  	info->var.xoffset = 0;
  	info->var.yoffset = 0;
  	__fill_var(&info->var, info, fb);
-diff --git a/drivers/tty/vt/vt.c b/drivers/tty/vt/vt.c
-index f8b7710..82f7524 100644
 --- a/drivers/tty/vt/vt.c
 +++ b/drivers/tty/vt/vt.c
 @@ -89,6 +89,7 @@
@@ -62,7 +58,7 @@ index f8b7710..82f7524 100644
  #define MAX_NR_CON_DRIVER 16
  
  #define CON_DRIVER_FLAG_MODULE 1
-@@ -599,6 +602,191 @@ void vc_uniscr_copy_line(const struct vc_data *vc, void *dest, bool viewed,
+@@ -599,6 +602,199 @@ void vc_uniscr_copy_line(const struct vc
  	}
  }
  
@@ -117,12 +113,15 @@ index f8b7710..82f7524 100644
 +static void vc_rgb_swap(const struct vc_data *vc, struct vc_rgb *rgb, u8 attr)
 +{
 +	struct vc_rgb old = *rgb;
++	u32 marks = old.fg & VC_RGB_MARKS;
 +
 +	/* The caller swaps the colors in the attribute, that is enough. */
 +	if (!old.fg && !old.bg)
 +		return;
 +
-+	rgb->fg = old.bg ?: VC_RGB_INDEX | (attr >> 4);
++	/* underline and italic belong to the character, not to its color */
++	old.fg &= ~VC_RGB_MARKS;
++	rgb->fg = (old.bg ?: VC_RGB_INDEX | (attr >> 4)) | marks;
 +	rgb->bg = old.fg ?: VC_RGB_INDEX | (attr & 0x0f);
 +}
 +
@@ -167,10 +166,6 @@ index f8b7710..82f7524 100644
 +	if (vc->vc_hi_font_mask == 0x100)
 +		color &= 0x7f;
 +
-+	/*
-+	 * Unlike the 16 colors, a direct color is not replaced to indicate
-+	 * italic or underline.
-+	 */
 +	if (vc->state.intensity == VCI_HALF_BRIGHT && (rgb.fg & VC_RGB_DIRECT))
 +		rgb.fg = VC_RGB_DIRECT | ((rgb.fg >> 1) & 0x7f7f7f);
 +
@@ -178,6 +173,15 @@ index f8b7710..82f7524 100644
 +		vc_rgb_swap(vc, &rgb, color);
 +	if (vc->vc_decscnm)
 +		vc_rgb_swap(vc, &erase, color);
++
++	/*
++	 * Unlike the 16 colors, a direct color is not replaced to indicate
++	 * italic or underline. The console driver draws them instead.
++	 */
++	if (rgb.fg && vc->state.underline)
++		rgb.fg |= VC_RGB_UNDERLINE;
++	if (rgb.fg && vc->state.italic)
++		rgb.fg |= VC_RGB_ITALIC;
 +
 +	vc->vc_rgb_attr = rgb;
 +	vc->vc_rgb_erase_attr = erase;
@@ -254,7 +258,7 @@ index f8b7710..82f7524 100644
  static void con_scroll(struct vc_data *vc, unsigned int top,
  		       unsigned int bottom, enum con_scroll dir,
  		       unsigned int nr)
-@@ -625,6 +813,8 @@ static void con_scroll(struct vc_data *vc, unsigned int top,
+@@ -625,6 +821,8 @@ static void con_scroll(struct vc_data *v
  	}
  	scr_memmovew(dst, src, (rows - nr) * vc->vc_size_row);
  	scr_memsetw(clear, vc->vc_video_erase_char, vc->vc_size_row * nr);
@@ -263,7 +267,7 @@ index f8b7710..82f7524 100644
  }
  
  static void do_update_region(struct vc_data *vc, unsigned long start, int count)
-@@ -641,7 +831,8 @@ static void do_update_region(struct vc_data *vc, unsigned long start, int count)
+@@ -641,7 +839,8 @@ static void do_update_region(struct vc_d
  		int startx = xx;
  		u16 *q = p;
  		while (xx < vc->vc_cols && count) {
@@ -273,7 +277,7 @@ index f8b7710..82f7524 100644
  				if (p > q)
  					vc->vc_sw->con_putcs(vc, q, p-q, yy, startx);
  				startx = xx;
-@@ -721,12 +912,22 @@ static u8 build_attr(struct vc_data *vc, u8 _color,
+@@ -721,12 +920,22 @@ static u8 build_attr(struct vc_data *vc,
  
  static void update_attr(struct vc_data *vc)
  {
@@ -297,7 +301,7 @@ index f8b7710..82f7524 100644
  }
  
  /* Note: inverting the screen twice should revert to the original state */
-@@ -738,6 +939,7 @@ void invert_screen(struct vc_data *vc, int offset, int count, bool viewed)
+@@ -738,6 +947,7 @@ void invert_screen(struct vc_data *vc, i
  
  	count /= 2;
  	p = screenpos(vc, offset, viewed);
@@ -305,7 +309,7 @@ index f8b7710..82f7524 100644
  	if (vc->vc_sw->con_invert_region) {
  		vc->vc_sw->con_invert_region(vc, p, count);
  	} else {
-@@ -784,12 +986,17 @@ void complement_pos(struct vc_data *vc, int offset)
+@@ -784,12 +994,17 @@ void complement_pos(struct vc_data *vc,
  	static int old_offset = -1;
  	static unsigned short old;
  	static unsigned short oldx, oldy;
@@ -323,7 +327,7 @@ index f8b7710..82f7524 100644
  		if (con_should_update(vc))
  			con_putc(vc, old, oldy, oldx);
  		notify_update(vc);
-@@ -804,6 +1011,13 @@ void complement_pos(struct vc_data *vc, int offset)
+@@ -804,6 +1019,13 @@ void complement_pos(struct vc_data *vc,
  		old = scr_readw(p);
  		new = old ^ vc->vc_complement_mask;
  		scr_writew(new, p);
@@ -337,7 +341,7 @@ index f8b7710..82f7524 100644
  		if (con_should_update(vc)) {
  			oldx = (offset >> 1) % vc->vc_cols;
  			oldy = (offset >> 1) / vc->vc_cols;
-@@ -820,6 +1034,8 @@ static void insert_char(struct vc_data *vc, unsigned int nr)
+@@ -820,6 +1042,8 @@ static void insert_char(struct vc_data *
  	vc_uniscr_insert(vc, nr);
  	scr_memmovew(p + nr, p, (vc->vc_cols - vc->state.x - nr) * 2);
  	scr_memsetw(p, vc->vc_video_erase_char, nr * 2);
@@ -346,7 +350,7 @@ index f8b7710..82f7524 100644
  	vc->vc_need_wrap = 0;
  	if (con_should_update(vc))
  		do_update_region(vc, (unsigned long) p,
-@@ -834,6 +1050,8 @@ static void delete_char(struct vc_data *vc, unsigned int nr)
+@@ -834,6 +1058,8 @@ static void delete_char(struct vc_data *
  	scr_memmovew(p, p + nr, (vc->vc_cols - vc->state.x - nr) * 2);
  	scr_memsetw(p + vc->vc_cols - vc->state.x - nr, vc->vc_video_erase_char,
  			nr * 2);
@@ -355,7 +359,7 @@ index f8b7710..82f7524 100644
  	vc->vc_need_wrap = 0;
  	if (con_should_update(vc))
  		do_update_region(vc, (unsigned long) p,
-@@ -841,11 +1059,13 @@ static void delete_char(struct vc_data *vc, unsigned int nr)
+@@ -841,11 +1067,13 @@ static void delete_char(struct vc_data *
  }
  
  static int softcursor_original = -1;
@@ -369,7 +373,7 @@ index f8b7710..82f7524 100644
  
  	if (!(type & CUR_SW))
  		return;
-@@ -860,6 +1080,14 @@ static void add_softcursor(struct vc_data *vc)
+@@ -860,6 +1088,14 @@ static void add_softcursor(struct vc_dat
  	if ((type & CUR_INVERT_FG_BG) && (i & CUR_FG) == ((i & CUR_BG) >> 4))
  		i ^= CUR_FG;
  	scr_writew(i, (u16 *)vc->vc_pos);
@@ -384,7 +388,7 @@ index f8b7710..82f7524 100644
  	if (con_should_update(vc))
  		con_putc(vc, i, vc->state.y, vc->state.x);
  }
-@@ -867,7 +1095,11 @@ static void add_softcursor(struct vc_data *vc)
+@@ -867,7 +1103,11 @@ static void add_softcursor(struct vc_dat
  static void hide_softcursor(struct vc_data *vc)
  {
  	if (softcursor_original != -1) {
@@ -396,7 +400,7 @@ index f8b7710..82f7524 100644
  		if (con_should_update(vc))
  			con_putc(vc, softcursor_original, vc->state.y,
  				 vc->state.x);
-@@ -952,6 +1184,7 @@ void clear_buffer_attributes(struct vc_data *vc)
+@@ -952,6 +1192,7 @@ void clear_buffer_attributes(struct vc_d
  	for (; count > 0; count--, p++) {
  		scr_writew((scr_readw(p)&mask) | (vc->vc_video_erase_char & ~mask), p);
  	}
@@ -404,7 +408,7 @@ index f8b7710..82f7524 100644
  }
  
  void redraw_screen(struct vc_data *vc, int is_switch)
-@@ -1044,8 +1277,11 @@ static void visual_init(struct vc_data *vc, int num, bool init)
+@@ -1044,8 +1285,11 @@ static void visual_init(struct vc_data *
  	vc->vc_hi_font_mask = 0;
  	vc->vc_complement_mask = 0;
  	vc->vc_can_do_color = 0;
@@ -416,7 +420,7 @@ index f8b7710..82f7524 100644
  	if (!vc->vc_complement_mask)
  		vc->vc_complement_mask = vc->vc_can_do_color ? 0x7700 : 0x0800;
  	vc->vc_s_complement_mask = vc->vc_complement_mask;
-@@ -1177,6 +1413,7 @@ static int vc_do_resize(struct tty_struct *tty, struct vc_data *vc,
+@@ -1177,6 +1421,7 @@ static int vc_do_resize(struct tty_struc
  	unsigned int new_cols, new_rows, new_row_size, new_screen_size;
  	unsigned short *oldscreen, *newscreen;
  	u32 **new_uniscr = NULL;
@@ -424,7 +428,7 @@ index f8b7710..82f7524 100644
  
  	WARN_CONSOLE_UNLOCKED();
  
-@@ -1222,6 +1459,11 @@ static int vc_do_resize(struct tty_struct *tty, struct vc_data *vc,
+@@ -1222,6 +1467,11 @@ static int vc_do_resize(struct tty_struc
  		}
  	}
  
@@ -436,7 +440,7 @@ index f8b7710..82f7524 100644
  	if (vc_is_sel(vc))
  		clear_selection();
  
-@@ -1232,6 +1474,7 @@ static int vc_do_resize(struct tty_struct *tty, struct vc_data *vc,
+@@ -1232,6 +1482,7 @@ static int vc_do_resize(struct tty_struc
  	if (err) {
  		kfree(newscreen);
  		vc_uniscr_free(new_uniscr);
@@ -444,7 +448,7 @@ index f8b7710..82f7524 100644
  		return err;
  	}
  
-@@ -1271,6 +1514,8 @@ static int vc_do_resize(struct tty_struct *tty, struct vc_data *vc,
+@@ -1271,6 +1522,8 @@ static int vc_do_resize(struct tty_struc
  	vc_uniscr_set(vc, new_uniscr);
  
  	update_attr(vc);
@@ -453,7 +457,7 @@ index f8b7710..82f7524 100644
  
  	while (old_origin < end) {
  		scr_memcpyw((unsigned short *) new_origin,
-@@ -1289,6 +1534,7 @@ static int vc_do_resize(struct tty_struct *tty, struct vc_data *vc,
+@@ -1289,6 +1542,7 @@ static int vc_do_resize(struct tty_struc
  	vc->vc_screenbuf_size = new_screen_size;
  	set_origin(vc);
  	kfree(oldscreen);
@@ -461,7 +465,7 @@ index f8b7710..82f7524 100644
  
  	/* do part of a reset_terminal() */
  	vc->vc_top = 0;
-@@ -1377,6 +1623,7 @@ struct vc_data *vc_deallocate(unsigned int currcons)
+@@ -1377,6 +1631,7 @@ struct vc_data *vc_deallocate(unsigned i
  		}
  		vc_uniscr_free(vc->vc_saved_uni_lines);
  		vc->vc_saved_uni_lines = NULL;
@@ -469,7 +473,7 @@ index f8b7710..82f7524 100644
  	}
  	return vc;
  }
-@@ -1400,24 +1647,21 @@ const unsigned char color_table[] = { 0, 4, 2, 6, 1, 5, 3, 7,
+@@ -1400,24 +1655,21 @@ const unsigned char color_table[] = { 0,
  				       8,12,10,14, 9,13,11,15 };
  EXPORT_SYMBOL(color_table);
  
@@ -498,7 +502,7 @@ index f8b7710..82f7524 100644
  };
  module_param_array(default_blu, byte, NULL, S_IRUGO | S_IWUSR);
  EXPORT_SYMBOL(default_blu);
-@@ -1566,6 +1810,7 @@ static void csi_J(struct vc_data *vc, enum CSI_J vpar)
+@@ -1566,6 +1818,7 @@ static void csi_J(struct vc_data *vc, en
  		return;
  	}
  	scr_memsetw(start, vc->vc_video_erase_char, 2 * count);
@@ -506,7 +510,7 @@ index f8b7710..82f7524 100644
  	if (con_should_update(vc))
  		do_update_region(vc, (unsigned long) start, count);
  	vc->vc_need_wrap = 0;
-@@ -1601,6 +1846,7 @@ static void csi_K(struct vc_data *vc)
+@@ -1601,6 +1854,7 @@ static void csi_K(struct vc_data *vc)
  	}
  	vc_uniscr_clear_line(vc, vc->state.x + offset, count);
  	scr_memsetw(start + offset, vc->vc_video_erase_char, 2 * count);
@@ -514,7 +518,7 @@ index f8b7710..82f7524 100644
  	vc->vc_need_wrap = 0;
  	if (con_should_update(vc))
  		do_update_region(vc, (unsigned long)(start + offset), count);
-@@ -1613,6 +1859,7 @@ static void csi_X(struct vc_data *vc)
+@@ -1613,6 +1867,7 @@ static void csi_X(struct vc_data *vc)
  
  	vc_uniscr_clear_line(vc, vc->state.x, count);
  	scr_memsetw((unsigned short *)vc->vc_pos, vc->vc_video_erase_char, 2 * count);
@@ -522,7 +526,7 @@ index f8b7710..82f7524 100644
  	if (con_should_update(vc))
  		vc->vc_sw->con_clear(vc, vc->state.y, vc->state.x, count);
  	vc->vc_need_wrap = 0;
-@@ -1626,6 +1873,7 @@ static void default_attr(struct vc_data *vc)
+@@ -1626,6 +1881,7 @@ static void default_attr(struct vc_data
  	vc->state.reverse = false;
  	vc->state.blink = false;
  	vc->state.color = vc->vc_def_color;
@@ -530,11 +534,10 @@ index f8b7710..82f7524 100644
  }
  
  struct rgb { u8 r; u8 g; u8 b; };
-@@ -1680,6 +1928,80 @@ static void rgb_background(struct vc_data *vc, const struct rgb *c)
- 		| (c->r&0x80) >> 1 | (c->g&0x80) >> 2 | (c->b&0x80) >> 3;
+@@ -1681,14 +1937,87 @@ static void rgb_background(struct vc_dat
  }
  
-+/*
+ /*
 + * Select one of the 16 palette colors, @idx is in ANSI order. The first 8 are
 + * what SGR 30-37 and 40-47 select. The others don't change the intensity, and
 + * are available as background even if the font has 512 glyphs.
@@ -608,10 +611,10 @@ index f8b7710..82f7524 100644
 +	}
 +}
 +
- /*
++/*
   * ITU T.416 Higher colour modes. They break the usual properties of SGR codes
   * and thus need to be detected and ignored by hand.
-@@ -1687,8 +2009,7 @@ static void rgb_background(struct vc_data *vc, const struct rgb *c)
+  *
   * Subcommands 3 (CMY) and 4 (CMYK) are so insane there's no point in
   * supporting them.
   */
@@ -621,7 +624,7 @@ index f8b7710..82f7524 100644
  {
  	struct rgb c;
  
-@@ -1698,18 +2019,34 @@ static int vc_t416_color(struct vc_data *vc, int i,
+@@ -1698,18 +2027,34 @@ static int vc_t416_color(struct vc_data
  
  	if (vc->vc_par[i] == 5 && i + 1 <= vc->vc_npar) {
  		/* 256 colours */
@@ -659,7 +662,7 @@ index f8b7710..82f7524 100644
  
  	return i;
  }
-@@ -1821,20 +2158,25 @@ static void csi_m(struct vc_data *vc)
+@@ -1821,20 +2166,25 @@ static void csi_m(struct vc_data *vc)
  			vc->state.reverse = false;
  			break;
  		case CSI_m_FG_COLOR:
@@ -687,7 +690,7 @@ index f8b7710..82f7524 100644
  			vc->state.intensity = VCI_BOLD;
  			vc->vc_par[i] -= CSI_m_BRIGHT_FG_COLOR_OFF;
  			fallthrough;
-@@ -1842,14 +2184,19 @@ static void csi_m(struct vc_data *vc)
+@@ -1842,14 +2192,19 @@ static void csi_m(struct vc_data *vc)
  			vc->vc_par[i] -= CSI_m_FG_COLOR_BEG;
  			vc->state.color = color_table[vc->vc_par[i]] |
  				(vc->state.color & 0xf0);
@@ -707,7 +710,7 @@ index f8b7710..82f7524 100644
  			break;
  		}
  	update_attr(vc);
-@@ -1925,6 +2272,7 @@ static void enter_alt_screen(struct vc_data *vc)
+@@ -1925,6 +2280,7 @@ static void enter_alt_screen(struct vc_d
  		return;
  	vc->vc_saved_uni_lines = vc->vc_uni_lines;
  	vc->vc_uni_lines = NULL;
@@ -715,7 +718,7 @@ index f8b7710..82f7524 100644
  	vc->vc_saved_rows = vc->vc_rows;
  	vc->vc_saved_cols = vc->vc_cols;
  	save_cur(vc);
-@@ -1966,6 +2314,7 @@ static void leave_alt_screen(struct vc_data *vc)
+@@ -1966,6 +2322,7 @@ static void leave_alt_screen(struct vc_d
  	}
  	vc_uniscr_set(vc, vc->vc_saved_uni_lines);
  	vc->vc_saved_uni_lines = NULL;
@@ -723,7 +726,7 @@ index f8b7710..82f7524 100644
  	restore_cur(vc);
  	/* Update the entire screen */
  	if (con_should_update(vc))
-@@ -2292,6 +2641,7 @@ static void reset_terminal(struct vc_data *vc, int do_clear)
+@@ -2292,6 +2649,7 @@ static void reset_terminal(struct vc_dat
  		vc->vc_saved_screen = NULL;
  		vc_uniscr_free(vc->vc_saved_uni_lines);
  		vc->vc_saved_uni_lines = NULL;
@@ -731,7 +734,7 @@ index f8b7710..82f7524 100644
  		vc->vc_saved_rows = 0;
  		vc->vc_saved_cols = 0;
  	}
-@@ -3241,6 +3591,7 @@ static int vc_con_write_normal(struct vc_data *vc, int tc, int c,
+@@ -3241,6 +3599,7 @@ static int vc_con_write_normal(struct vc
  		tc |= (vc_attr << 8) & ~himask;
  
  		scr_writew(tc, (u16 *)vc->vc_pos);
@@ -739,7 +742,7 @@ index f8b7710..82f7524 100644
  
  		if (con_should_update(vc) && draw->x < 0) {
  			draw->x = vc->state.x;
-@@ -3508,6 +3859,7 @@ static void vt_console_print(struct console *co, const char *b, unsigned count)
+@@ -3508,6 +3867,7 @@ static void vt_console_print(struct cons
  		}
  		vc_uniscr_putc(vc, c);
  		scr_writew((vc->vc_attr << 8) + c, (unsigned short *)vc->vc_pos);
@@ -747,7 +750,7 @@ index f8b7710..82f7524 100644
  		notify_write(vc, c);
  		cnt++;
  		if (vc->state.x == vc->vc_cols - 1) {
-@@ -5105,6 +5457,21 @@ u16 vcs_scr_readw(const struct vc_data *vc, const u16 *org)
+@@ -5105,6 +5465,21 @@ u16 vcs_scr_readw(const struct vc_data *
  
  void vcs_scr_writew(struct vc_data *vc, u16 val, u16 *org)
  {
@@ -769,10 +772,7 @@ index f8b7710..82f7524 100644
  	scr_writew(val, org);
  	if ((unsigned long)org == vc->vc_pos) {
  		softcursor_original = -1;
-diff --git a/drivers/tty/vt/vt_palette.h b/drivers/tty/vt/vt_palette.h
-new file mode 100644
-index 0000000..0315b78
---- /dev/null
+--- a/drivers/tty/vt/vt_palette.h
 +++ b/drivers/tty/vt/vt_palette.h
 @@ -0,0 +1,87 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
@@ -862,8 +862,6 @@ index 0000000..0315b78
 +#endif
 +
 +#endif /* _VT_PALETTE_H */
-diff --git a/drivers/video/console/Kconfig b/drivers/video/console/Kconfig
-index 9f81af3..8e9d023 100644
 --- a/drivers/video/console/Kconfig
 +++ b/drivers/video/console/Kconfig
 @@ -111,6 +111,68 @@ config FRAMEBUFFER_CONSOLE_ROTATION
@@ -935,8 +933,38 @@ index 9f81af3..8e9d023 100644
  config FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER
  	bool "Framebuffer Console Deferred Takeover"
  	depends on FB=y && FRAMEBUFFER_CONSOLE && DUMMY_CONSOLE
-diff --git a/drivers/video/fbdev/core/fbcon.c b/drivers/video/fbdev/core/fbcon.c
-index 57ddb95..7607e58 100644
+--- a/drivers/video/fbdev/core/bitblit.c
++++ b/drivers/video/fbdev/core/bitblit.c
+@@ -23,6 +23,19 @@
+ /*
+  * Accelerated handlers.
+  */
++/* Byte @i of a glyph's @row, moved @shift pixels right (left if negative) */
++static u8 shifted_byte(const u8 *row, int width, int i, int shift)
++{
++	int pos = i * 8 - shift, byte = pos >> 3;
++	u16 bits = 0;
++
++	if (byte >= 0 && byte < width)
++		bits = row[byte] << 8;
++	if (byte >= -1 && byte < width - 1)
++		bits |= row[byte + 1];
++	return bits >> (8 - (pos & 7));
++}
++
+ static void update_attr(u8 *dst, const u8 *src, int attribute, struct vc_data *vc)
+ {
+ 	int i, offset = (vc->vc_font.height < 10) ? 1 : 2;
+@@ -33,6 +46,9 @@ static void update_attr(u8 *dst, const u
+ 	offset = cellsize - (offset * width);
+ 	for (i = 0; i < cellsize; i++) {
+ 		c = src[i];
++		if (attribute & FBCON_ATTRIBUTE_ITALIC)	/* 1 pixel in 4 rows */
++			c = shifted_byte(src + i - i % width, width, i % width,
++					 ((int)vc->vc_font.height / 2 - i / width) >> 2);
+ 		if (attribute & FBCON_ATTRIBUTE_UNDERLINE && i >= offset)
+ 			c = 0xff;
+ 		if (attribute & FBCON_ATTRIBUTE_BOLD)
 --- a/drivers/video/fbdev/core/fbcon.c
 +++ b/drivers/video/fbdev/core/fbcon.c
 @@ -71,6 +71,7 @@
@@ -957,7 +985,7 @@ index 57ddb95..7607e58 100644
  #define divides(a, b)	((!(a) || (b)%(a)) ? 0 : 1)
  
  /*
-@@ -379,6 +383,48 @@ static int get_color(struct vc_data *vc, struct fb_info *info,
+@@ -379,6 +383,48 @@ static int get_color(struct vc_data *vc,
  	return color;
  }
  
@@ -1006,22 +1034,33 @@ index 57ddb95..7607e58 100644
  static int get_fg_color(struct vc_data *vc, struct fb_info *info, u16 c)
  {
  	return get_color(vc, info, c, true);
-@@ -389,12 +435,26 @@ static int get_bg_color(struct vc_data *vc, struct fb_info *info, u16 c)
+@@ -389,12 +435,37 @@ static int get_bg_color(struct vc_data *
  	return get_color(vc, info, c, false);
  }
  
-+/* Get the colors to draw character @c with. @rgb may be NULL. */
++/*
++ * Get the colors to draw character @c with, and tell get_attribute() about
++ * underline and italic. @rgb may be NULL.
++ */
 +static void fbcon_get_colors(struct vc_data *vc, struct fb_info *info, u16 c,
 +			     const struct vc_rgb *rgb, int *fg, int *bg)
 +{
++	struct fbcon_par *par = info->fbcon_par;
++
 +	*fg = get_fg_color(vc, info, c);
 +	*bg = get_bg_color(vc, info, c);
++	par->rgb_attribute = 0;
 +
 +	if (!rgb || console_blanked || !fbcon_can_do_rgb(info))
 +		return;
 +
 +	*fg = fbcon_rgb_color(info, rgb->fg, FB_PSEUDO_PALETTE_FG, *fg);
 +	*bg = fbcon_rgb_color(info, rgb->bg, FB_PSEUDO_PALETTE_BG, *bg);
++
++	if (rgb->fg & VC_RGB_UNDERLINE)
++		par->rgb_attribute |= FBCON_ATTRIBUTE_UNDERLINE;
++	if (rgb->fg & VC_RGB_ITALIC)
++		par->rgb_attribute |= FBCON_ATTRIBUTE_ITALIC;
 +}
 +
  static void fb_flashcursor(struct work_struct *work)
@@ -1034,7 +1073,7 @@ index 57ddb95..7607e58 100644
  	bool enable;
  	int ret;
  
-@@ -421,9 +481,9 @@ static void fb_flashcursor(struct work_struct *work)
+@@ -421,9 +492,9 @@ static void fb_flashcursor(struct work_s
  
  	c = scr_readw((u16 *) vc->vc_pos);
  	enable = par->cursor_flash && !par->cursor_state.enable;
@@ -1047,7 +1086,7 @@ index 57ddb95..7607e58 100644
  
  	/*
  	 * Re-arm under console_lock so that a concurrent
-@@ -572,6 +632,15 @@ static int __init fb_console_setup(char *this_opt)
+@@ -572,6 +643,15 @@ static int __init fb_console_setup(char
  			continue;
  		}
  
@@ -1063,7 +1102,7 @@ index 57ddb95..7607e58 100644
  		if (!strncmp(options, "margin:", 7)) {
  			options += 7;
  			if (*options)
-@@ -687,6 +756,8 @@ static void fbcon_prepare_logo(struct vc_data *vc, struct fb_info *info,
+@@ -687,6 +767,8 @@ static void fbcon_prepare_logo(struct vc
  	 */
  	if (fb_get_color_depth(&info->var, &info->fix) == 1)
  		erase &= ~0x400;
@@ -1072,7 +1111,7 @@ index 57ddb95..7607e58 100644
  	logo_height = fb_prepare_logo(info, par->rotate);
  	logo_lines = DIV_ROUND_UP(logo_height, vc->vc_font.height);
  	logo_lines = min(logo_lines, rows);
-@@ -1186,6 +1257,7 @@ static void fbcon_init(struct vc_data *vc, bool init)
+@@ -1186,6 +1268,7 @@ static void fbcon_init(struct vc_data *v
  	}
  
  	vc->vc_can_do_color = (fb_get_color_depth(&info->var, &info->fix)!=1);
@@ -1080,7 +1119,7 @@ index 57ddb95..7607e58 100644
  	vc->vc_complement_mask = vc->vc_can_do_color ? 0x7700 : 0x0800;
  	if (vc->vc_font.charcount == 256) {
  		vc->vc_hi_font_mask = 0;
-@@ -1397,8 +1469,9 @@ static void __fbcon_clear(struct vc_data *vc, unsigned int sy, unsigned int sx,
+@@ -1397,8 +1480,9 @@ static void __fbcon_clear(struct vc_data
  		fbcon_clear_margins(vc, 0);
  	}
  
@@ -1092,7 +1131,7 @@ index 57ddb95..7607e58 100644
  	/* Split blits that cross physical y_wrap boundary */
  
  	y_break = p->vrows - p->yscroll;
-@@ -1417,17 +1490,44 @@ static void fbcon_clear(struct vc_data *vc, unsigned int sy, unsigned int sx,
+@@ -1417,17 +1501,44 @@ static void fbcon_clear(struct vc_data *
  	__fbcon_clear(vc, sy, sx, 1, width);
  }
  
@@ -1142,7 +1181,7 @@ index 57ddb95..7607e58 100644
  }
  
  static void fbcon_clear_margins(struct vc_data *vc, int bottom_only)
-@@ -1443,7 +1543,8 @@ static void fbcon_cursor(struct vc_data *vc, bool enable)
+@@ -1443,7 +1554,8 @@ static void fbcon_cursor(struct vc_data
  {
  	struct fb_info *info = fbcon_info_from_console(vc->vc_num);
  	struct fbcon_par *par = info->fbcon_par;
@@ -1152,7 +1191,7 @@ index 57ddb95..7607e58 100644
  
  	par->cur_blink_jiffies = msecs_to_jiffies(vc->vc_cur_blink_ms);
  
-@@ -1460,9 +1561,9 @@ static void fbcon_cursor(struct vc_data *vc, bool enable)
+@@ -1460,9 +1572,9 @@ static void fbcon_cursor(struct vc_data
  	if (!par->bitops->cursor)
  		return;
  
@@ -1165,7 +1204,7 @@ index 57ddb95..7607e58 100644
  }
  
  static int scrollback_phys_max = 0;
-@@ -1508,6 +1609,7 @@ static void fbcon_set_disp(struct fb_info *info, struct fb_var_screeninfo *var,
+@@ -1508,6 +1620,7 @@ static void fbcon_set_disp(struct fb_inf
  	fb_set_var(info, var);
  	par->var = info->var;
  	vc->vc_can_do_color = (fb_get_color_depth(&info->var, &info->fix)!=1);
@@ -1173,7 +1212,7 @@ index 57ddb95..7607e58 100644
  	vc->vc_complement_mask = vc->vc_can_do_color ? 0x7700 : 0x0800;
  	if (vc->vc_font.charcount == 256) {
  		vc->vc_hi_font_mask = 0;
-@@ -1681,10 +1783,10 @@ static void fbcon_redraw_move(struct vc_data *vc, struct fbcon_display *p,
+@@ -1681,10 +1794,10 @@ static void fbcon_redraw_move(struct vc_
  
  		do {
  			c = scr_readw(s);
@@ -1186,7 +1225,7 @@ index 57ddb95..7607e58 100644
  						    dy, x);
  					x += s - start;
  					start = s;
-@@ -1693,7 +1795,7 @@ static void fbcon_redraw_move(struct vc_data *vc, struct fbcon_display *p,
+@@ -1693,7 +1806,7 @@ static void fbcon_redraw_move(struct vc_
  			s++;
  		} while (s < le);
  		if (s > start)
@@ -1195,7 +1234,7 @@ index 57ddb95..7607e58 100644
  		dy++;
  	}
  }
-@@ -1716,7 +1818,7 @@ static void fbcon_redraw_blit(struct vc_data *vc, struct fb_info *info,
+@@ -1716,7 +1829,7 @@ static void fbcon_redraw_blit(struct vc_
  		do {
  			c = scr_readw(s);
  
@@ -1204,7 +1243,7 @@ index 57ddb95..7607e58 100644
  				if (s > start) {
  					par->bitops->bmove(vc, info, line + ycount, x,
  							   line, x, 1, s - start);
-@@ -1729,6 +1831,7 @@ static void fbcon_redraw_blit(struct vc_data *vc, struct fb_info *info,
+@@ -1729,6 +1842,7 @@ static void fbcon_redraw_blit(struct vc_
  			}
  
  			scr_writew(c, d);
@@ -1212,7 +1251,7 @@ index 57ddb95..7607e58 100644
  			s++;
  			d++;
  		} while (s < le);
-@@ -1758,35 +1861,47 @@ static void fbcon_redraw(struct vc_data *vc, int line, int count, int offset)
+@@ -1758,35 +1872,47 @@ static void fbcon_redraw(struct vc_data
  		unsigned short c;
  		int x = 0;
  		unsigned short attr = 1;
@@ -1269,7 +1308,7 @@ index 57ddb95..7607e58 100644
  		if (offset > 0)
  			line++;
  		else {
-@@ -1895,6 +2010,9 @@ static bool fbcon_scroll(struct vc_data *vc, unsigned int t, unsigned int b,
+@@ -1895,6 +2021,9 @@ static bool fbcon_scroll(struct vc_data
  							(b - count)),
  				    vc->vc_video_erase_char,
  				    vc->vc_size_row * count);
@@ -1279,7 +1318,7 @@ index 57ddb95..7607e58 100644
  			return true;
  
  		case SCROLL_WRAP_MOVE:
-@@ -1966,6 +2084,9 @@ static bool fbcon_scroll(struct vc_data *vc, unsigned int t, unsigned int b,
+@@ -1966,6 +2095,9 @@ static bool fbcon_scroll(struct vc_data
  							(b - count)),
  				    vc->vc_video_erase_char,
  				    vc->vc_size_row * count);
@@ -1289,7 +1328,7 @@ index 57ddb95..7607e58 100644
  			return true;
  		}
  		break;
-@@ -1983,6 +2104,9 @@ static bool fbcon_scroll(struct vc_data *vc, unsigned int t, unsigned int b,
+@@ -1983,6 +2115,9 @@ static bool fbcon_scroll(struct vc_data
  							t),
  				    vc->vc_video_erase_char,
  				    vc->vc_size_row * count);
@@ -1299,7 +1338,7 @@ index 57ddb95..7607e58 100644
  			return true;
  
  		case SCROLL_WRAP_MOVE:
-@@ -2052,6 +2176,9 @@ static bool fbcon_scroll(struct vc_data *vc, unsigned int t, unsigned int b,
+@@ -2052,6 +2187,9 @@ static bool fbcon_scroll(struct vc_data
  							t),
  				    vc->vc_video_erase_char,
  				    vc->vc_size_row * count);
@@ -1309,7 +1348,7 @@ index 57ddb95..7607e58 100644
  			return true;
  		}
  	}
-@@ -2256,6 +2383,7 @@ static bool fbcon_switch(struct vc_data *vc)
+@@ -2256,6 +2394,7 @@ static bool fbcon_switch(struct vc_data
  	}
  
  	vc->vc_can_do_color = (fb_get_color_depth(&info->var, &info->fix)!=1);
@@ -1317,7 +1356,7 @@ index 57ddb95..7607e58 100644
  	vc->vc_complement_mask = vc->vc_can_do_color ? 0x7700 : 0x0800;
  
  	if (vc->vc_font.charcount > 256)
-@@ -2308,12 +2436,15 @@ static void fbcon_generic_blank(struct vc_data *vc, struct fb_info *info,
+@@ -2308,12 +2447,15 @@ static void fbcon_generic_blank(struct v
  	if (blank) {
  		unsigned short charmask = vc->vc_hi_font_mask ?
  			0x1ff : 0xff;
@@ -1333,7 +1372,7 @@ index 57ddb95..7607e58 100644
  	}
  }
  
-@@ -3382,6 +3513,23 @@ err:
+@@ -3382,6 +3524,23 @@ err:
  	return count;
  }
  
@@ -1357,7 +1396,7 @@ index 57ddb95..7607e58 100644
  static DEVICE_ATTR_RW(cursor_blink);
  static DEVICE_ATTR_RW(rotate);
  static DEVICE_ATTR_WO(rotate_all);
-@@ -3390,6 +3538,9 @@ static struct attribute *fbcon_device_attrs[] = {
+@@ -3390,6 +3549,9 @@ static struct attribute *fbcon_device_at
  	&dev_attr_cursor_blink.attr,
  	&dev_attr_rotate.attr,
  	&dev_attr_rotate_all.attr,
@@ -1367,8 +1406,34 @@ index 57ddb95..7607e58 100644
  	NULL
  };
  
-diff --git a/include/drm/drm_fb_helper.h b/include/drm/drm_fb_helper.h
-index 0c5e5ed..78056ca 100644
+--- a/drivers/video/fbdev/core/fbcon.h
++++ b/drivers/video/fbdev/core/fbcon.h
+@@ -96,6 +96,7 @@ struct fbcon_par {
+ 	int    cursor_reset;
+ 	int    blank_state;
+ 	int    graphics;
++	int    rgb_attribute;		/* FBCON_ATTRIBUTE_* for direct colors */
+ 	bool   initialized;
+ 	bool   cursor_blink_on;
+ 	int    rotate;
+@@ -215,6 +216,7 @@ void fbcon_fill_cursor_mask(struct fbcon
+ #define FBCON_ATTRIBUTE_UNDERLINE 1
+ #define FBCON_ATTRIBUTE_REVERSE   2
+ #define FBCON_ATTRIBUTE_BOLD      4
++#define FBCON_ATTRIBUTE_ITALIC    8	/* not with rotation */
+ 
+ static inline int real_y(struct fbcon_display *p, int ypos)
+ {
+@@ -227,7 +229,8 @@ static inline int real_y(struct fbcon_di
+ 
+ static inline int get_attribute(struct fb_info *info, u16 c)
+ {
+-	int attribute = 0;
++	struct fbcon_par *par = info->fbcon_par;
++	int attribute = par->rgb_attribute;
+ 
+ 	if (fb_get_color_depth(&info->var, &info->fix) == 1) {
+ 		if (attr_underline(c))
 --- a/include/drm/drm_fb_helper.h
 +++ b/include/drm/drm_fb_helper.h
 @@ -117,7 +117,7 @@ struct drm_fb_helper_funcs {
@@ -1389,17 +1454,19 @@ index 0c5e5ed..78056ca 100644
  	struct drm_clip_rect damage_clip;
  	spinlock_t damage_lock;
  	struct work_struct damage_work;
-diff --git a/include/linux/console_struct.h b/include/linux/console_struct.h
-index fe915af..3b2558a 100644
 --- a/include/linux/console_struct.h
 +++ b/include/linux/console_struct.h
-@@ -29,11 +29,26 @@ enum vc_intensity {
+@@ -29,11 +29,30 @@ enum vc_intensity {
  	VCI_MASK = 0x3,
  };
  
 +/* Colours in struct vc_rgb. 0 means: use the colour in the screen buffer. */
 +#define VC_RGB_DIRECT		0x01000000	/* 0xRRGGBB in the low 24 bits */
 +#define VC_RGB_INDEX		0x02000000	/* palette entry in the low 4 bits */
++/* Added to a foreground that is not 0, also to an inverted one */
++#define VC_RGB_UNDERLINE	0x04000000
++#define VC_RGB_ITALIC		0x08000000
++#define VC_RGB_MARKS		(VC_RGB_UNDERLINE | VC_RGB_ITALIC)
 +
 +/**
 + * struct vc_rgb -- colours of a cell beyond the 16 in the screen buffer
@@ -1420,7 +1487,7 @@ index fe915af..3b2558a 100644
   * @Gx_charset: what's G0/G1 slot set to (like GRAF_MAP, LAT1_MAP)
   * @charset: what character set to use (0=G0 or 1=G1)
   * @intensity: see enum vc_intensity for values
-@@ -46,6 +61,7 @@ struct vc_state {
+@@ -46,6 +65,7 @@ struct vc_state {
  	unsigned int	x, y;
  
  	unsigned char	color;
@@ -1428,7 +1495,7 @@ index fe915af..3b2558a 100644
  
  	unsigned char	Gx_charset[2];
  	unsigned int	charset		: 1;
-@@ -171,6 +187,7 @@ struct vc_data {
+@@ -171,6 +191,7 @@ struct vc_data {
  	unsigned int	vc_priv		: 3;
  	unsigned int	vc_need_wrap	: 1;
  	unsigned int	vc_can_do_color	: 1;
@@ -1436,7 +1503,7 @@ index fe915af..3b2558a 100644
  	unsigned int	vc_report_mouse : 2;
  	unsigned int	vc_bracketed_paste : 1;
  	unsigned char	vc_utf		: 1;	/* Unicode UTF-8 encoding */
-@@ -190,6 +207,12 @@ struct vc_data {
+@@ -190,6 +211,12 @@ struct vc_data {
  	u32		**vc_saved_uni_lines;
  	unsigned int	vc_saved_cols;
  	unsigned int	vc_saved_rows;
@@ -1449,8 +1516,6 @@ index fe915af..3b2558a 100644
  	/* additional information is in vt_kern.h */
  };
  
-diff --git a/include/linux/fb.h b/include/linux/fb.h
-index e9a26e8..4210993 100644
 --- a/include/linux/fb.h
 +++ b/include/linux/fb.h
 @@ -439,6 +439,16 @@ struct fb_tile_ops {
@@ -1470,10 +1535,7 @@ index e9a26e8..4210993 100644
  
  
  struct fb_info {
-diff --git a/include/linux/vt_rgb.h b/include/linux/vt_rgb.h
-new file mode 100644
-index 0000000..7ab95fb
---- /dev/null
+--- a/include/linux/vt_rgb.h
 +++ b/include/linux/vt_rgb.h
 @@ -0,0 +1,98 @@
 +/* SPDX-License-Identifier: GPL-2.0 */

@@ -140,7 +140,8 @@ has 4 bytes per cell instead of 2 (character in bits 0 to 20, attribute in bits 
 Fonts can have up to 16 MB. The space must be glyph 32. A font loader without the patch still works for fonts up to 512 glyphs.
 
 ## Limits
-- Italic and underline don't show on text with a 24-bit foreground. The console marks them with a colour, and the RGB one wins.
+- Underline is a line and italic a slanted character only on text with a 24-bit or bright (90-97) foreground. With the other colours
+  the console marks both with a colour, as without the patch. Slanted characters can lose a pixel at the edge, and a rotated screen doesn't slant them.
 - A screen full of gradients scrolls slower than text, because each cell is drawn separately (450 against 613 lines/s at 4K).
 - `/dev/vcsa` only knows the closest of the 16 colours.
 - The patch is not meant for upstream, and a new kernel version may need a rebase.
