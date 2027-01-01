@@ -24,6 +24,18 @@ def image(k):
     elif KSET and k != "base" and k[:3] != "g21": k = KSET + "-" + k
     return os.path.join(WORK, "bzImage-" + k)
 
+def child_setup():
+    """Runs in QEMU's process before it starts. The VM must not outlive the test. And no io_uring: since 10.2 QEMU's main thread can miss
+    a wake-up and sleep 20 s or more (gitlab.com/qemu-project/qemu/-/issues/4581), so io_uring_setup fails with ENOSYS (seccomp, x86-64)."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl(1, 15)
+    # wrong architecture: allow; io_uring_setup (425): ENOSYS (38); everything else: allow
+    rules = [(0x20, 0, 0, 4), (0x15, 0, 3, 0xC000003E), (0x20, 0, 0, 0), (0x15, 0, 1, 425), (0x06, 0, 0, 0x00050000 | 38), (0x06, 0, 0, 0x7FFF0000)]
+    code = ctypes.create_string_buffer(b"".join(struct.pack("HBBI", *r) for r in rules))
+    prog = ctypes.create_string_buffer(struct.pack("HxxxxxxQ", len(rules), ctypes.addressof(code)))
+    if libc.prctl(38, 1, 0, 0, 0) or libc.prctl(22, 2, ctypes.c_void_p(ctypes.addressof(prog)), 0, 0):
+        raise OSError(ctypes.get_errno(), "seccomp")
+
 class VM:
     def __init__(self, kernel, append="", mem=768, vga=False, res=(1024, 768), serial=0, log="ttyS0"):
         rd = initrd(); self.dir = tempfile.mkdtemp(prefix="vm-", dir=os.environ.get("VMTMP", "/tmp"))
@@ -34,7 +46,7 @@ class VM:
             "-append", f"console=tty0 console={log} " + "loglevel=4 panic=-1 consoleblank=0 log_buf_len=4M " + ("nomodeset " if vga else "") + append,
             "-serial", "file:" + self.log, "-chardev", f"socket,id=a,path={a},server=on,wait=off", "-serial", "chardev:a", *(x for i in range(serial) for x in ("-serial", f"file:{self.dir}/tty{i + 2}")),  # ttyS2, ttyS3: what the kernel writes
             "-qmp", f"unix:{q},server=on,wait=off"], stderr=open(self.dir + "/qemu.err", "w"),
-            preexec_fn=lambda: ctypes.CDLL(None).prctl(1, 15))  # the VM must not outlive the test
+            preexec_fn=child_setup)
         self.q = self._conn(q).makefile("rw"); self.q.readline(); self.qmp("qmp_capabilities")
         self.a = self._conn(a); self.a.settimeout(90 if KVM else 240); self.f = self.a.makefile("rb")
         while self.f.readline() != b"READY\n": pass
