@@ -25,6 +25,7 @@ Changed here on 2026-12-30 and 2026-12-31 (by Verity-ArdentSynapse, with Claude)
 - The maps from glyphs back to characters were freed while a screen reader could still read them. They are now
   replaced as a whole and freed after an RCU grace period. The same goes for the Unicode map that holds them, which
   has this problem in the kernel without the patch too.
+- console_map_init() takes the console lock, which con_set_default_unimap() requires (2027-01-01).
 - Kconfig: not together with console rotation, tile blitting or the VGA, MDA, STI and Newport text consoles, which
   still use 16-bit cells.
 
@@ -937,7 +938,13 @@ SOFTWARE.
  }
  
  /*
-@@ -898,4 +1034,3 @@ console_map_init(void)
+@@ -894,8 +1030,9 @@ console_map_init(void)
+ {
+ 	int i;
+ 
++	/* con_set_default_unimap() needs it */
++	guard(console_lock)();
+ 	for (i = 0; i < MAX_NR_CONSOLES; i++)
  		if (vc_cons_allocated(i) && !*vc_cons[i].d->uni_pagedict_loc)
  			con_set_default_unimap(vc_cons[i].d);
  }
