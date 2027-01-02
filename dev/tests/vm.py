@@ -75,10 +75,10 @@ class VM:
     def _shot(self):
         p = self.dir + "/s.ppm"; self.qmp("screendump", filename=p); return Image.open(io.BytesIO(open(p, "rb").read())).convert("RGB")
     def shot(self):
-        """Screenshot, once the screen stands still."""
+        """Screenshot, once the screen stands still for VMSETTLE seconds. 0.04 is enough for a small kernel; one with many debug options needs 0.2."""
         time.sleep(0.06); a = self._shot()
         for _ in range(100):
-            time.sleep(0.04); b = self._shot()
+            time.sleep(float(os.environ.get("VMSETTLE", "0.04"))); b = self._shot()
             if ImageChops.difference(a, b).getbbox() is None: return b
             a = b
         raise RuntimeError("screen doesn't stand still")
