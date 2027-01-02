@@ -121,6 +121,7 @@ def one(name):
     if vm: pr,log=vm.close(); open(f"{WORK}/log-speech-{name}.txt","w").write(log)
     return name,res,list(fails),(pr or [])[:6],time.time()-t
 if __name__=="__main__":
+    import heavy; heavy.lock()
     initrd(); names=[g for g in GROUPS if not sys.argv[1:] or any(g.startswith(n) for n in sys.argv[1:])]; bad=0
     from concurrent.futures import ThreadPoolExecutor
     import subprocess

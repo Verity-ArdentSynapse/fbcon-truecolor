@@ -144,6 +144,7 @@ def one(name):
     if vm: pr,log=vm.close(); open(f"{WORK}/log-gap-{name}.txt","w").write(log)
     return name,res,list(fails),pr[:6],time.time()-t
 if __name__=="__main__":
+    import heavy; heavy.lock()
     initrd(); helper(32); helper(64); names=[g for g in GROUPS if not sys.argv[1:] or any(g.startswith(n) for n in sys.argv[1:])]; bad=0
     with ProcessPoolExecutor(5) as ex: # two VMs each
         for name,r,f,pr,dt in ex.map(one,names):

@@ -246,6 +246,7 @@ def run(name):
     if vm: pr,log=vm.close(); open(f"{WORK}/log-{name}.txt","w").write(log)
     return name,res,list(fails),pr[:6],time.time()-t
 if __name__=="__main__":
+    import heavy; heavy.lock()
     # with 32-bit cells there is no rotation; the themes don't depend on the cells
     names=sys.argv[1:] or [g for g in GROUPS if not KSET or not g.startswith("theme") and (g!="rotate" or CELL==2)]; names=[g for n in names for g in {**GROUPS,**SPEED} if g==n or g.startswith(n)]; bad=0; res={}
     # speed is measured one VM at a time
