@@ -92,6 +92,8 @@ def glyphs():
 
 def console_font():
     """(glyphs, width, height) of the font this console uses now."""
+    if not shutil.which('setfont'):
+        return None, 'setfont is missing (package kbd)'
     d = tempfile.mkdtemp(prefix='fbcon-test-')
     try:
         p = subprocess.run(['setfont', '-O', d + '/f'], capture_output=True, text=True, errors='replace')

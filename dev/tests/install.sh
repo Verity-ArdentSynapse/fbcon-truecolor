@@ -25,6 +25,20 @@ same does-not-fit-unchanged
 v=$T/src/drivers/video/fbdev/core/fbcon.c
 sed -i '1i /* moved */' "$v"; run lines-moved kernel '1\nn\n' 1 'only some line numbers differ'
 cp "$T/orig/drivers/video/fbdev/core/fbcon.c" "$v"
+# an older version's patch in the source that the script itself unpacked: refuse, then a fresh copy from a small archive, with .config kept
+kv=$(sed -n 's/^KVER=//p' "$P/install.sh"); w=$T/work/linux-$kv; mkdir -p "$T/work" "$T/repo"; cp -R "$T/orig" "$w"; cp -R "$P/patches" "$T/repo/"
+(cd "$T/work" && tar -cJf "linux-$kv.tar.xz" "linux-$kv")
+patch -s -p1 -d "$w" < "$P/patches/fbcon-truecolor.patch"; echo '/* old version */' >> "$w/include/linux/vt_rgb.h"; sed -i 's/vc_rgb_cells/vc_rgb_cellz/' "$w/include/linux/vt_rgb.h"
+echo CONFIG_KEPT=y > "$w/.config"
+sed "s/^KSUM=.*/KSUM=$(sha256sum < "$T/work/linux-$kv.tar.xz" | cut -d' ' -f1)/" "$P/install.sh" > "$T/repo/install.sh"
+update() { # update NAME ANSWERS EXPECTED-EXIT EXPECTED-TEXT
+	printf "$2" | DESTDIR=$T/root ${TEST_SH:-sh} "$T/repo/install.sh" --source "$w" --work "$T/work" kernel > "$T/$1.log" 2>&1; rc=$?
+	[ $rc = "$3" ] && grep -q "$4" "$T/$1.log"; result "$1" $?
+}
+update update-refused '1\nn\n' 1 'take the old one out'
+grep -q cellz "$w/include/linux/vt_rgb.h"; result update-refused-unchanged $?
+update update '1\ny\ny\nn\n' 0 'Patched: '
+grep -q CONFIG_KEPT "$w/.config" && ! grep -q cellz "$w/include/linux/vt_rgb.h"; result update-keeps-config $?
 # another first line of context in the first change
 n=$(sed -n '\,^--- a/drivers/video/fbdev/core/fbcon.c,,$ s/^@@ -\([0-9]*\).*/\1/p' "$P/patches/fbcon-truecolor.patch" | head -n 1)
 sed -i "${n}s,\$, /* other */," "$v"; run inexact kernel '1\n\n' 1 'Not an exact match'

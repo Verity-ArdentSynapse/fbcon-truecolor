@@ -393,6 +393,15 @@ patch_tree() { # patch_tree NAME [-R]
 	try_patch "$TREE" "$1" "${2:-}" || return 1
 	in_tree patch -s -p1 -f -E --no-backup-if-mismatch ${2:-} -d "$TREE" < "$P/patches/$1.patch"
 }
+fresh_source() { # an update: replace the source that an older version of this script unpacked and patched. Sets st
+	say "This script unpacked it. A fresh copy gets the new patch; the kernel settings (.config) are kept, other changes in it are lost."
+	yes "Delete $TREE and unpack it again?" y || return 0
+	fetch "$KURL" "$KSUM" "$WORK/linux-$KVER.tar.xz"
+	rm -rf "$TREE.new"; say "Unpacking ..."; unpack "$WORK/linux-$KVER.tar.xz" "$TREE.new"
+	[ ! -f "$TREE/.config" ] || cp "$TREE/.config" "$TREE.new/.config" || die "can't copy $TREE/.config"
+	rm -rf "$TREE" && mv "$TREE.new" "$TREE" || die "can't replace $TREE"
+	st=none
+}
 choose_patch() { # sets BIG and applies the patch
 	say ""
 	say "Which patch?"
@@ -404,6 +413,9 @@ choose_patch() { # sets BIG and applies the patch
 	[ "$st" = "$want" ] && { say "$TREE already has $want.patch."; return; }
 	if [ "$st" = other ]; then
 		warn "$TREE has another version of this patch, or it was changed since."
+		[ "$TREE" != "$(cd "$WORK" 2>/dev/null && pwd -P)/linux-$KVER" ] || fresh_source
+	fi
+	if [ "$st" = other ]; then
 		die "take the old one out with the patch file it was made with (patch -R -p1 < old.patch), or use a fresh source."
 	fi
 	if [ "$st" != none ]; then

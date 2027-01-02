@@ -82,6 +82,8 @@ Apply **one** of these patches with `patch -p1` in the kernel source:
 
 `glyph21.patch` has the big fonts without the colours. It is there to show which part comes from where.
 To upgrade from an older version, take the old one out first with the patch file you applied then: `patch -R -p1 < old.patch`.
+With `install.sh`, get the new version of this repository and run `./install.sh kernel`: it offers to replace the kernel source that it
+downloaded itself and keeps your kernel settings.
 
 Then `tic -x -e linux-256color setup/linux-truecolor.ti` as root, and copy `setup/fbcon-truecolor.sh` to `/etc/profile.d/`.
 
